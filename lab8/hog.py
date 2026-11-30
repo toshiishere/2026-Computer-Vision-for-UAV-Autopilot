@@ -135,11 +135,6 @@ while True:
             [cx, y2]
         ], dtype=np.float64)
 
-        width_points = np.array([
-            [x1, cy],
-            [x2, cy]
-        ], dtype=np.float64)
-
         # Correct lens distortion
         height_points = cv2.undistortPoints(
             height_points.reshape(-1, 1, 2),
