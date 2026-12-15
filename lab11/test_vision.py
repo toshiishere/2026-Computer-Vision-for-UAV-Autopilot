@@ -94,6 +94,32 @@ class MarkerMaskTests(unittest.TestCase):
             detector.detect(blank, 4, .21)
             self.assertEqual(detect.call_count, 5)
 
+    def test_bottom_margin_covers_off_center_paper(self):
+        frame = marker_image([(2, 400, 280, 160)])
+        detector = vision()
+        detector.detect(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), 2, 0.)
+        mask = detector.line_mask(frame.shape, 0.)
+        self.assertEqual(int(mask[590, 480]), 0)  # Lower paper/tape outside old margin.
+        self.assertEqual(int(mask[640, 480]), 255)
+        self.assertEqual(int(mask[180, 480]), 255)  # Top margin is unchanged.
+
+
+class DirectionHistoryTests(unittest.TestCase):
+    def test_reverse_is_blocked_until_three_seconds_in_both_stages(self):
+        up = np.full((720, 960, 3), 255, np.uint8)
+        down = up.copy()
+        cv2.line(up, (480, 0), (480, 360), (0, 0, 0), 20)
+        cv2.line(down, (480, 360), (480, 719), (0, 0, 0), 20)
+        for stage in (1, 2):
+            follower = ChristmasFollower()
+            follower.stage = stage
+            self.assertGreater(follower.follow_line(up.copy(), False, now=0.)[2], 0)
+            follower.history_angle = 180.  # Keep the reverse inside the sampling arc.
+            self.assertEqual(follower.follow_line(down.copy(), False, now=2.99), STOP)
+            self.assertLess(follower.follow_line(down.copy(), False, now=3.)[2], 0)
+            follower.reset()
+            self.assertFalse(follower.recent_directions)
+
 
 class AlignmentTests(unittest.TestCase):
     def test_controller_is_nonblocking_and_preserves_tolerances(self):

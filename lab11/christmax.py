@@ -4,7 +4,9 @@ Set CONFIG to "snorlax" or "ginger" before flight. This module computes RC
 commands and draws onto the supplied frame; main.py owns flight and display.
 """
 import math
+from collections import deque
 from math import isfinite
+from time import monotonic
 
 import cv2
 import numpy as np
@@ -14,9 +16,9 @@ STOP = (0, 0, 0, 0)
 # circular 
 GAUSSIAN_BLUR_SIZE = 5
 BLACK_THRESHOLD = 75
-MIN_LINE_WIDTH = 9  # Tune using the original camera resolution.
+MIN_LINE_WIDTH = 15  # Tune using the original camera resolution.
 DEBUG_PREPROCESSING = False
-RADIUS = 200
+RADIUS = 100
 DETECTION_RANGE = 270
 CLUSTER_GAP = 25 # Maximum gap within a group (degrees)
 MIN_CLUSTER_POINTS = 3
@@ -28,6 +30,8 @@ ROUTE_ORIENTATION = {"snorlax": 135.0, "ginger": 45.0}
 ANGLE_TOLERANCE = 10.0
 HORIZONTAL_TOLERANCE = 15.0  # Local line tangent within 15 degrees of horizontal.
 INITIAL_ANGLE = 270.0  # Up in image coordinates; restored whenever following restarts.
+REVERSE_BLOCK_SECONDS = 3.0
+REVERSE_TOLERANCE = 30.0  # Reject candidates near the opposite of recent headings.
 DESCENT_SECONDS = 5.0
 TOF_MIN_TOTAL_DROP = 5.0  # cm over the descent interval
 TOF_DROP_STEP = 1.0       # cm; tolerate quantization and sensor noise
@@ -148,10 +152,11 @@ class ChristmasFollower:
     def reset(self):
         self.stage = 1
         self.history_angle = INITIAL_ANGLE
+        self.recent_directions = deque()
         self.descent.reset()
         self.status = 'Stage 1 - ready'
 
-    def follow_line(self, frame, show=True, valid_mask=None, gray=None):
+    def follow_line(self, frame, show=True, valid_mask=None, gray=None, now=None):
         """Return RC values; draw diagnostics on frame when show is true.
 
         valid_mask is 255 where lines are allowed, 0 around ArUco markers/tape.
@@ -159,6 +164,15 @@ class ChristmasFollower:
         The caller owns the display window. Vision runs before drawing overlays.
         """
         h, w = frame.shape[:2]
+        now = monotonic() if now is None else now
+        while self.recent_directions and now - self.recent_directions[0][0] >= REVERSE_BLOCK_SECONDS:
+            self.recent_directions.popleft()
+
+        def permitted(candidates):
+            return [angle for angle in candidates
+                    if not any(angle_distance(angle, (previous + 180) % 360) <= REVERSE_TOLERANCE
+                               for _, previous in self.recent_directions)]
+
         center = (w // 2, h // 2)
         if gray is None:
             gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
@@ -209,17 +223,17 @@ class ChristmasFollower:
                 cv2.dilate(preferred_edges, kernel, iterations=1), mask)
             horizontal_intersections = cv2.bitwise_and(
                 cv2.dilate(horizontal_edges, kernel, iterations=1), mask)
-            candidates = circle_candidates(preferred_intersections, center, reference)
+            candidates = permitted(circle_candidates(preferred_intersections, center, reference))
             if candidates:
                 priority_text = ' | Vertical/diagonal priority'
             else:
-                candidates = circle_candidates(horizontal_intersections, center, reference)
+                candidates = permitted(circle_candidates(horizontal_intersections, center, reference))
                 priority_text = ' | Horizontal fallback' if candidates else ' | No line'
             intersections = preferred_intersections
         else:
             edges = cv2.dilate(edges, kernel, iterations=1)
             intersections = cv2.bitwise_and(edges, mask)
-            candidates = circle_candidates(intersections, center, reference)
+            candidates = permitted(circle_candidates(intersections, center, reference))
         selected = None
         if candidates:
             if self.stage == 1:
@@ -247,6 +261,7 @@ class ChristmasFollower:
 
         command = STOP
         if selected is not None:
+            self.recent_directions.append((now, selected))
             rad = math.radians(selected)
             lr = int(MOVE_SPEED * math.cos(rad))
             ud = int(-MOVE_SPEED * math.sin(rad))

@@ -48,6 +48,7 @@ MANUAL_TIMEOUT = 0.3
 ARUCO_DETECTION_MAX_WIDTH = 640
 ARUCO_FULL_SCAN_INTERVAL = 0.2  # Full-resolution fallback for small/missed markers.
 ARUCO_MASK_PADDING = 0.6  # Extra margin on EACH side, relative to marker size.
+ARUCO_MASK_BOTTOM_PADDING = 1.1  # Marker sits high on A4; include lower paper/tape.
 ARUCO_MASK_MIN_PADDING = 12  # Pixels at the original camera resolution.
 ARUCO_MASK_HOLD = 0.3  # Retain exclusions briefly across missed detections.
 
@@ -246,6 +247,8 @@ class ArucoVision:
                           int(ceil(float(max(high - low)) * ARUCO_MASK_PADDING)))
             left, top = np.floor(low - padding).astype(int)
             right, bottom = np.ceil(high + padding).astype(int)
+            bottom = int(ceil(high[1] + max(ARUCO_MASK_MIN_PADDING,
+                                          float(high[1] - low[1]) * ARUCO_MASK_BOTTOM_PADDING)))
             left, right = max(0, left), min(w - 1, right)
             top, bottom = max(0, top), min(h - 1, bottom)
             cv2.rectangle(allowed, (left, top), (right, bottom), 0, -1)
