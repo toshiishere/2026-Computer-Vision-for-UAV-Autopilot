@@ -1,23 +1,20 @@
-﻿"""Phase 1: approach the face, climb above it, and align at the wall entry."""
+"""Phase 1: approach the face, climb above it, and align at the wall entry."""
 import cv2
 
-from .aruco_alignment import ARUCO_ALIGN_HOLD_FRAMES, WALL_ENTRY_MARKER_ID, AlignController, STOP, align_marker
+from .aruco_alignment import AlignController, STOP, align_marker
 from .cas import FaceDistance
 
-FACE_TARGET_DISTANCE_CM = 150.0
-FACE_DISTANCE_TOLERANCE_CM = 10.0
-FACE_CENTER_TOLERANCE_CM = 8.0
-FACE_HOLD_FRAMES = 3
-FACE_APPROACH_MAX_SPEED = 20
-FACE_CLEARANCE_CM = 10.0
-FACE_CLIMB_SPEED = 15
-FACE_CLIMB_TIMEOUT_SECONDS = 6.0
+from .config import (
+    ARUCO_ALIGN_HOLD_FRAMES, FACE_APPROACH_KP, FACE_APPROACH_MAX_SPEED, FACE_CENTER_TOLERANCE_CM,
+    FACE_CLEARANCE_CM, FACE_CLIMB_SPEED, FACE_CLIMB_TIMEOUT_SECONDS, FACE_DISTANCE_TOLERANCE_CM,
+    FACE_HOLD_FRAMES, FACE_TARGET_DISTANCE_CM, WALL_ENTRY_MARKER_ID,
+)
 
 
 def face_correction(error, tolerance):
     if abs(error) <= tolerance:
         return 0
-    return round(max(-FACE_APPROACH_MAX_SPEED, min(FACE_APPROACH_MAX_SPEED, error * 0.5)))
+    return round(max(-FACE_APPROACH_MAX_SPEED, min(FACE_APPROACH_MAX_SPEED, error * FACE_APPROACH_KP)))
 
 
 class Phase1:

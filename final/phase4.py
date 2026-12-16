@@ -1,10 +1,11 @@
-﻿"""Phase 4: align with the landing marker and report readiness to land."""
+"""Phase 4: align with the landing marker and report readiness to land."""
 import cv2
 
-from .aruco_alignment import ARUCO_ALIGN_HOLD_FRAMES, AlignController, align_marker
+from .aruco_alignment import AlignController, align_marker
 
-LANDING_MARKER_ID = 3
-LANDING_ALIGNMENT_DISTANCE_CM = 50.0
+from .config import (
+    ARUCO_ALIGN_HOLD_FRAMES, LANDING_ALIGNMENT_DISTANCE_CM, LANDING_MARKER_ID,
+)
 
 
 class Phase4:

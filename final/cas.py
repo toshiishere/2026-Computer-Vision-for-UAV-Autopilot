@@ -1,13 +1,13 @@
-﻿"""Frontal face detection and distance from a calibrated camera frame."""
+"""Frontal face detection and distance from a calibrated camera frame."""
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 
-FACE_WIDTH_CM = 14.0
-FACE_WIDTH_RATIO = 0.75
-FACE_HEIGHT_RATIO = 0.95
+from .config import (
+    FACE_HEIGHT_RATIO, FACE_WIDTH_CM, FACE_WIDTH_RATIO,
+)
 
 
 @dataclass(frozen=True)

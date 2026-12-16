@@ -7,38 +7,20 @@ from time import monotonic
 import cv2
 import numpy as np
 
-from .aruco_alignment import ARUCO_ALIGN_HOLD_FRAMES, WALL_ENTRY_MARKER_ID, AlignController, STOP, align_marker
+from .aruco_alignment import AlignController, STOP, align_marker
 
-# circular 
-GAUSSIAN_BLUR_SIZE = 5
-BLACK_THRESHOLD = 75
-MIN_LINE_WIDTH = 15  # Tune using the original camera resolution.
-HORIZONTAL_OVERLAY_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
-DEBUG_PREPROCESSING = False
-RADIUS = 100
-DETECTION_RANGE = 270
-CLUSTER_GAP = 25 # Maximum gap within a group (degrees)
-MIN_CLUSTER_POINTS = 3
-MOVE_SPEED = 10
+from .config import (
+    ANGLE_TOLERANCE, ARUCO_ALIGN_HOLD_FRAMES, BLACK_THRESHOLD, CLUSTER_GAP, DEBUG_PREPROCESSING,
+    DEFAULT_ROUTE, DESCENT_SECONDS, DETECTION_RANGE, GAUSSIAN_BLUR_SIZE, HORIZONTAL_OVERLAY_SIZE,
+    HORIZONTAL_TOLERANCE, INITIAL_ANGLE, LINE_SEARCH_UP_SPEED, MIN_CLUSTER_POINTS, MIN_FLIGHT_TOF,
+    MIN_LINE_WIDTH, MOVE_SPEED, RADIUS, REVERSE_BLOCK_SECONDS, REVERSE_TOLERANCE,
+    ROUTE_ORIENTATION, TOF_DROP_STEP, TOF_MAX_GAP, TOF_MAX_PLATEAU, TOF_MAX_VALID,
+    TOF_MIN_TOTAL_DROP, TOF_MIN_VALID, TOF_RISE_TOLERANCE, WALL_ENTRY_MARKER_ID,
+    WALL_EXIT_MARKER_ID,
+)
 
-# Phase 2 configuration
-DEFAULT_ROUTE = "ginger"  # Can be overridden with main.py --route.
-ROUTE_ORIENTATION = {"snorlax": 135.0, "ginger": 45.0}
-ANGLE_TOLERANCE = 10.0
-HORIZONTAL_TOLERANCE = 15.0  # Local line tangent within 15 degrees of horizontal.
-INITIAL_ANGLE = 270.0  # Up in image coordinates; restored whenever following restarts.
-REVERSE_BLOCK_SECONDS = 3.0
-REVERSE_TOLERANCE = 30.0  # Reject candidates near the opposite of recent headings.
-DESCENT_SECONDS = 5.0
-TOF_MIN_TOTAL_DROP = 5.0  # cm over the descent interval
-TOF_DROP_STEP = 1.0       # cm; tolerate quantization and sensor noise
-TOF_RISE_TOLERANCE = 2.0  # cm
-TOF_MAX_PLATEAU = 0.75    # s without a new lower reading
-TOF_MAX_GAP = 0.4         # s between fresh telemetry packets
-TOF_MIN_VALID = 1.0      # cm
-TOF_MAX_VALID = 300.0    # cm; tune to sensor/room
-MIN_FLIGHT_TOF = 30.0    # cm; inhibit downward RC near the floor
-# =======================================================
+HORIZONTAL_OVERLAY_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (HORIZONTAL_OVERLAY_SIZE,) * 2)
+
 
 class DescentDetector:
     """Recognize a continuous, measured descent, not just a negative RC command."""
@@ -312,10 +294,6 @@ class ChristmasFollower:
         self.status = (f'ToF {tof:.1f} cm | Descent {self.descent.elapsed:.1f}/{DESCENT_SECONDS:g}s'
                        if self.stage == 1 else f'Stage 2 | ToF {tof:.1f} cm')
         return False
-
-
-WALL_EXIT_MARKER_ID = 4
-LINE_SEARCH_UP_SPEED = 10
 
 
 class Phase2:

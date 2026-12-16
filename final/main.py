@@ -19,19 +19,18 @@ import numpy as np
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from final.aruco_alignment import ARUCO_MARKER_SIZE_CM, ArucoVision, STOP, load_calibration
+from final.aruco_alignment import ArucoVision, STOP, load_calibration
 from final.cas import FaceDistance
 from final.phase1 import Phase1
-from final.phase2 import DEFAULT_ROUTE, ROUTE_ORIENTATION, Phase2
+from final.phase2 import Phase2
 from final.phase3 import Phase3
 from final.phase4 import Phase4
 
-FRAME_TIMEOUT = 0.3
-MANUAL_TIMEOUT = 0.3
-MANUAL_CONTROL_SPEED = 20
-RECORD_DIRECTORY = Path(__file__).resolve().parents[1] / 'record'
-RECORD_FPS = 25
-KEY_DISPLAY_SECONDS = 1.0
+from final.config import (
+    ARUCO_MARKER_SIZE_CM, CALIBRATION_PATH, DEFAULT_ROUTE, FRAME_TIMEOUT, KEY_DISPLAY_SECONDS,
+    MANUAL_CONTROL_SPEED, MANUAL_TIMEOUT, RECORD_DIRECTORY, RECORD_FPS, ROUTE_ORIENTATION,
+)
+
 MANUAL_DIRECTIONS = {
     ord('w'): (0, 1, 0, 0), ord('s'): (0, -1, 0, 0),
     ord('a'): (-1, 0, 0, 0), ord('d'): (1, 0, 0, 0),
@@ -146,8 +145,7 @@ def draw_key_overlay(frame, movement_keys, last_key_label):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    calibration_path = Path(__file__).resolve().with_name('camera.xml')
-    parser.add_argument('--calibration', type=Path, default=calibration_path)
+    parser.add_argument('--calibration', type=Path, default=CALIBRATION_PATH)
     parser.add_argument('--marker-size', type=float, default=ARUCO_MARKER_SIZE_CM)
     parser.add_argument('--route', choices=ROUTE_ORIENTATION, default=DEFAULT_ROUTE,
                         help='Select the wall route while doll recognition is being developed.')
