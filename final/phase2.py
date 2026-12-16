@@ -1,22 +1,19 @@
-"""Christmas tree line following and ToF stage detection for lab11/main.py.
-
-Set CONFIG to "snorlax" or "ginger" before flight. This module computes RC
-commands and draws onto the supplied frame; main.py owns flight and display.
-"""
-import math
+"""Phase 2: align at the wall, acquire the line, follow it, and align at the exit."""
 from collections import deque
-from math import isfinite
+import math
+from math import atan2, degrees, isfinite
 from time import monotonic
 
 import cv2
 import numpy as np
 
-STOP = (0, 0, 0, 0)
+from .aruco_alignment import ARUCO_ALIGN_DISTANCE_CM, ARUCO_ALIGN_HOLD_FRAMES, AlignController, STOP
 
 # circular 
 GAUSSIAN_BLUR_SIZE = 5
 BLACK_THRESHOLD = 75
 MIN_LINE_WIDTH = 15  # Tune using the original camera resolution.
+HORIZONTAL_OVERLAY_KERNEL = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (31, 31))
 DEBUG_PREPROCESSING = False
 RADIUS = 100
 DETECTION_RANGE = 270
@@ -24,8 +21,8 @@ CLUSTER_GAP = 25 # Maximum gap within a group (degrees)
 MIN_CLUSTER_POINTS = 3
 MOVE_SPEED = 10
 
-# ================= Lab11 configuration =================
-CONFIG = "ginger"  # Set to "snorlax" or "ginger" before flight.
+# Phase 2 configuration
+DEFAULT_ROUTE = "ginger"  # Can be overridden with main.py --route.
 ROUTE_ORIENTATION = {"snorlax": 135.0, "ginger": 45.0}
 ANGLE_TOLERANCE = 10.0
 HORIZONTAL_TOLERANCE = 15.0  # Local line tangent within 15 degrees of horizontal.
@@ -142,9 +139,9 @@ def circle_candidates(intersections, center, reference):
 
 
 class ChristmasFollower:
-    def __init__(self, route=CONFIG):
+    def __init__(self, route=DEFAULT_ROUTE):
         if route not in ROUTE_ORIENTATION:
-            raise ValueError('CONFIG must be "snorlax" or "ginger"')
+            raise ValueError('DEFAULT_ROUTE must be "snorlax" or "ginger"')
         self.route = route
         self.descent = DescentDetector()
         self.reset()
@@ -272,6 +269,11 @@ class ChristmasFollower:
             # Show the whole detected dark-line mask, including portions away
             # from the sampling circle. Draw only after all vision calculations.
             output[filtered > 0] = (0, 0, 255)
+            if self.stage == 1:
+                # Color the tape near horizontal edges across the whole view.
+                orange = cv2.bitwise_and(cv2.dilate(horizontal_edges, HORIZONTAL_OVERLAY_KERNEL),
+                                         filtered)
+                output[orange > 0] = (0, 165, 255)
             cv2.ellipse(output, center, (RADIUS, RADIUS), reference,
                         -DETECTION_RANGE / 2, DETECTION_RANGE / 2, (255, 0, 0), 2)
             output[horizontal_intersections > 0] = (0, 165, 255)
@@ -311,3 +313,101 @@ class ChristmasFollower:
                        if self.stage == 1 else f'Stage 2 | ToF {tof:.1f} cm')
         return False
 
+
+WALL_ENTRY_MARKER_ID = 2
+WALL_EXIT_MARKER_ID = 4
+LINE_SEARCH_UP_SPEED = 10
+LINE_SEARCH_TIMEOUT_SECONDS = 3.0
+
+
+class Phase2:
+    def __init__(self, aruco_vision, route):
+        self.aruco_vision = aruco_vision
+        self.follower = ChristmasFollower(route)
+        self.alignment = AlignController()
+        self.reset()
+
+    def reset(self, skip_entry_alignment=False):
+        self.step = 'follow_wall' if skip_entry_alignment else 'align_entry'
+        self.aligned_frames = 0
+        self.alignment.reset()
+        self.follower.reset()
+        self.state_packet = None
+        self.state_time = None
+        self.line_search_started = None
+        self.aruco_ms = self.line_ms = 0.0
+        self.aruco_vision.recent.clear()
+
+    def update(self, frame, now):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        marker_id = WALL_ENTRY_MARKER_ID if self.step == 'align_entry' else WALL_EXIT_MARKER_ID
+        started = monotonic()
+        pose, corners, ids = self.aruco_vision.detect(gray, marker_id, now)
+        self.aruco_ms = (monotonic() - started) * 1000
+        self.line_ms = 0.0
+        if pose is not None and self.step == 'follow_wall':
+            self.step = 'align_exit'
+            self.alignment.reset()
+
+        if self.step in ('seek_line', 'follow_wall'):
+            started = monotonic()
+            mask = self.aruco_vision.line_mask(frame.shape, now)
+            command = self.follower.follow_line(frame, valid_mask=mask, gray=gray, now=now)
+            self.aruco_vision.draw_exclusions(frame)
+            self.line_ms = (monotonic() - started) * 1000
+            if self.step == 'seek_line':
+                if command != STOP:
+                    self.step = 'follow_wall'
+                elif now - self.line_search_started < LINE_SEARCH_TIMEOUT_SECONDS:
+                    return (0, 0, LINE_SEARCH_UP_SPEED, 0), False, 'Climbing to find the wall line'
+                else:
+                    return STOP, False, 'Line search timed out - hover'
+            return command, False, f'Following {self.follower.route} | Stage {self.follower.stage}'
+
+        if ids is not None:
+            cv2.aruco.drawDetectedMarkers(frame, corners, ids)
+        if pose is None:
+            self.reset_alignment()
+            return STOP, False, f'Marker {marker_id} missing - hover'
+        rotation_vector, position = pose
+        if not (np.all(np.isfinite(position)) and np.all(np.isfinite(rotation_vector))) or position[2] <= 0:
+            self.reset_alignment()
+            return STOP, False, 'Invalid marker pose - hover'
+        rotation, _ = cv2.Rodrigues(rotation_vector)
+        normal = rotation[:, 2]
+        if normal[2] < 0:
+            normal = -normal
+        cv2.drawFrameAxes(frame, self.aruco_vision.intrinsic, self.aruco_vision.distortion,
+                          rotation_vector, position, self.aruco_vision.size / 2)
+        command, aligned = self.alignment.velocity(position, normal, target_y=0)
+        self.aligned_frames = self.aligned_frames + 1 if aligned else 0
+        if self.aligned_frames >= ARUCO_ALIGN_HOLD_FRAMES:
+            self.reset_alignment()
+            if self.step == 'align_exit':
+                return STOP, True, f'Aligned with exit marker {marker_id}'
+            self.step = 'seek_line'
+            self.line_search_started = now
+            return STOP, False, f'Aligned with entry marker {marker_id}'
+        heading = degrees(atan2(normal[0], normal[2]))
+        distance = float(np.dot(position, normal))
+        return command, False, (f'Align ID {marker_id} | Plane {distance:.1f}/{ARUCO_ALIGN_DISTANCE_CM:g} cm'
+                                f' | Yaw {heading:.1f} deg | Height error {-position[1]:.1f} cm')
+
+    def reset_alignment(self):
+        self.aligned_frames = 0
+        self.alignment.reset()
+
+    def check_telemetry(self, packet, now, command):
+        if self.step != 'follow_wall':
+            return command
+        if packet is not self.state_packet:
+            self.state_packet, self.state_time = packet, now
+        if command[2] < 0:
+            try:
+                tof = float(packet['tof'])
+            except (KeyError, TypeError, ValueError):
+                tof = float('nan')
+            if (not isfinite(tof) or not MIN_FLIGHT_TOF < tof <= TOF_MAX_VALID
+                    or self.state_time is None or now - self.state_time > TOF_MAX_GAP):
+                command = STOP
+        return STOP if self.follower.update_tof(packet, now, command) else command

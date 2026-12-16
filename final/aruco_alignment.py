@@ -1,0 +1,216 @@
+"""Shared ArUco pose estimation, marker masking, and alignment control."""
+from math import atan2, ceil, degrees, isfinite, sqrt
+from time import monotonic
+
+import cv2
+import numpy as np
+
+STOP = (0, 0, 0, 0)
+ARUCO_MARKER_SIZE_CM = 15.0
+ARUCO_ALIGN_DISTANCE_CM = 100.0
+ARUCO_ALIGN_POSITION_DEADBAND = 3.0
+ARUCO_ALIGN_VERTICAL_DEADBAND = 3.0
+ARUCO_ALIGN_YAW_DEADBAND = 3.0
+ARUCO_ALIGN_MAX_HORIZONTAL_SPEED = 30
+ARUCO_ALIGN_MAX_VERTICAL_SPEED = 50
+ARUCO_ALIGN_MAX_YAW_SPEED = 30
+ARUCO_ALIGN_YAW_KP = 0.4
+ARUCO_ALIGN_HOLD_FRAMES = 3
+ARUCO_DETECTION_MAX_WIDTH = 640
+ARUCO_FULL_SCAN_INTERVAL = 0.2  # Full-resolution fallback for small/missed markers.
+ARUCO_MASK_PADDING = 0.6  # Extra margin on EACH side, relative to marker size.
+ARUCO_MASK_BOTTOM_PADDING = 1.1  # Marker sits high on A4; include lower paper/tape.
+ARUCO_MASK_MIN_PADDING = 12  # Pixels at the original camera resolution.
+ARUCO_MASK_HOLD = 0.3  # Retain exclusions briefly across missed detections.
+
+class AlignmentPID:
+    """Nonblocking PID with one shared monotonic timestamp per control frame."""
+
+    def __init__(self, kP, kI, kD):
+        self.kP, self.kI, self.kD = kP, kI, kD
+        self.initialize()
+
+    def initialize(self, now=None):
+        self.previous_time = monotonic() if now is None else now
+        self.previous_error = 0.0
+        self.integral = 0.0
+
+    def update(self, error, now):
+        dt = max(0.0, now - self.previous_time)
+        self.integral += error * dt
+        derivative = (error - self.previous_error) / dt if dt > 0 else 0.0
+        self.previous_time, self.previous_error = now, error
+        return self.kP * error + self.kI * self.integral + self.kD * derivative
+
+
+class AlignController:
+    """Align position and yaw to a marker plane."""
+
+    def __init__(self):
+        self.axes = [AlignmentPID(kP=0.7, kI=0.002, kD=0.1),
+                     AlignmentPID(kP=0.7, kI=0.002, kD=0.15),
+                     AlignmentPID(kP=ARUCO_ALIGN_YAW_KP, kI=0.02, kD=0.1),
+                     AlignmentPID(kP=1.0, kI=0.1, kD=0.1)]
+        self.reset()
+
+    def reset(self):
+        now = monotonic()
+        for pid in self.axes:
+            pid.initialize(now)
+        self.ready = False
+
+    def velocity(self, position, normal, target_distance=ARUCO_ALIGN_DISTANCE_CM,
+                 target_y=None):
+        """Return (RC, aligned), using the plane normal in camera coordinates.
+
+        The normal points into the marker (positive camera Z). At the current
+        height, target a point on its normal in X/Z and face the marker plane.
+        target_y enables vertical centering; otherwise vertical RC
+        remains zero. Pitch/roll are not controlled.
+        """
+        x, y, z = map(float, position)
+        nx, ny, nz = map(float, normal)
+        length = sqrt(nx*nx + ny*ny + nz*nz)
+        if (not all(isfinite(v) for v in (x, y, z, nx, ny, nz, length,
+                                          target_distance))
+                or z <= 0 or length <= 0 or target_distance <= 0
+                or (target_y is not None and not isfinite(target_y))):
+            self.reset()
+            return STOP, False
+
+        nx, ny, nz = nx / length, ny / length, nz / length
+        if nz < 0:
+            nx, ny, nz = -nx, -ny, -nz
+        horizontal_squared = nx*nx + nz*nz
+        if nz <= 0 or horizontal_squared < 0.01:
+            self.reset()
+            return STOP, False
+        # n dot t is perpendicular distance. Account for fixed camera height
+        # when solving for target X/Z, including markers tilted vertically.
+        scale = (target_distance - ny*y) / horizontal_squared
+        heading = degrees(atan2(nx, nz))
+        errors = (x - scale*nx, z - scale*nz, heading)
+        if target_y is not None:
+            errors += (target_y - y,)
+
+        now = monotonic()
+        if not self.ready:
+            for pid, error in zip(self.axes, errors):
+                pid.initialize(now)
+                pid.previous_error = error
+            self.ready = True
+
+        speeds = []
+        tolerances = (ARUCO_ALIGN_POSITION_DEADBAND, ARUCO_ALIGN_POSITION_DEADBAND, ARUCO_ALIGN_YAW_DEADBAND)
+        limits = (ARUCO_ALIGN_MAX_HORIZONTAL_SPEED, ARUCO_ALIGN_MAX_HORIZONTAL_SPEED, ARUCO_ALIGN_MAX_YAW_SPEED)
+        if target_y is not None:
+            tolerances += (ARUCO_ALIGN_VERTICAL_DEADBAND,)
+            limits += (ARUCO_ALIGN_MAX_VERTICAL_SPEED,)
+        for pid, error, tolerance, limit in zip(self.axes, errors, tolerances, limits):
+            output = pid.update(error, now)
+            speeds.append(0 if abs(error) <= tolerance else
+                          int(round(max(-limit, min(limit, output)))))
+
+        in_tolerance = all(abs(e) <= tol for e, tol in zip(errors, tolerances))
+        lr, fb, yaw = speeds[:3]
+        vertical = speeds[3] if target_y is not None else 0
+        return (lr, fb, vertical, yaw), in_tolerance
+
+
+def load_calibration(path):
+    storage = cv2.FileStorage(str(path), cv2.FILE_STORAGE_READ)
+    try:
+        if not storage.isOpened():
+            raise ValueError(f'Cannot open calibration: {path}')
+        intrinsic = storage.getNode('intrinsic').mat()
+        distortion = storage.getNode('distortion').mat()
+        if intrinsic is None or distortion is None:
+            raise ValueError('Calibration must contain intrinsic and distortion matrices')
+        return intrinsic, distortion
+    finally:
+        storage.release()
+
+
+class ArucoVision:
+    """Detect once for alignment and exclusions; pose uses original pixel coordinates."""
+
+    def __init__(self, intrinsic, distortion, size):
+        self.intrinsic, self.distortion, self.size = intrinsic, distortion, size
+        aruco = cv2.aruco
+        self.dictionary = aruco.getPredefinedDictionary(aruco.DICT_4X4_250)
+        self.parameters = (aruco.DetectorParameters() if hasattr(aruco, 'DetectorParameters')
+                           else aruco.DetectorParameters_create())
+        self.detector = (aruco.ArucoDetector(self.dictionary, self.parameters)
+                         if hasattr(aruco, 'ArucoDetector') else None)
+        self.last_full_scan = float('-inf')
+        self.recent = {}
+        self.exclusion_rectangles = []
+
+    def _detect(self, gray):
+        if self.detector is None:
+            return cv2.aruco.detectMarkers(gray, self.dictionary, parameters=self.parameters)[:2]
+        return self.detector.detectMarkers(gray)[:2]
+
+    def detect(self, gray, target_id, now):
+        h, w = gray.shape
+        scale = min(1.0, ARUCO_DETECTION_MAX_WIDTH / w)
+        small = (cv2.resize(gray, (round(w * scale), round(h * scale)),
+                            interpolation=cv2.INTER_AREA) if scale < 1 else gray)
+        corners, ids = self._detect(small)
+        markers = {}
+        if ids is not None:
+            # X/Y can have slightly different scale factors after rounding.
+            factors = np.array([w / small.shape[1], h / small.shape[0]], np.float32)
+            markers = {int(marker_id): points.astype(np.float32) * factors
+                       for marker_id, points in zip(ids.flatten(), corners)}
+        if (scale < 1 and target_id not in markers
+                and now - self.last_full_scan >= ARUCO_FULL_SCAN_INTERVAL):
+            corners, ids = self._detect(gray)
+            self.last_full_scan = now
+            if ids is not None:
+                markers.update({int(marker_id): points.astype(np.float32)
+                                for marker_id, points in zip(ids.flatten(), corners)})
+
+        pose = None
+        if target_id in markers:
+            points = markers[target_id].reshape(4, 1, 2).copy()
+            cv2.cornerSubPix(gray, points, (5, 5), (-1, -1),
+                             (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 15, 0.01))
+            markers[target_id] = points.reshape(1, 4, 2)
+            rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
+                [markers[target_id]], self.size, self.intrinsic, self.distortion)
+            pose = rvecs[0].reshape(3), tvecs[0].reshape(3)
+
+        # Cached detections are used only for masking, never for flight alignment.
+        self.recent = {marker_id: entry for marker_id, entry in self.recent.items()
+                       if now - entry[1] <= ARUCO_MASK_HOLD}
+        self.recent.update({marker_id: (points.copy(), now)
+                            for marker_id, points in markers.items()})
+        ids = np.array(list(markers), dtype=np.int32).reshape(-1, 1) if markers else None
+        return pose, list(markers.values()), ids
+
+    def line_mask(self, shape, now):
+        """255 allows line detection; 0 excludes markers, paper and nearby tape."""
+        h, w = shape[:2]
+        allowed = np.full((h, w), 255, np.uint8)
+        self.exclusion_rectangles = []
+        for points, seen in self.recent.values():
+            if now - seen > ARUCO_MASK_HOLD:
+                continue
+            points = points.reshape(4, 2)
+            low, high = points.min(axis=0), points.max(axis=0)
+            padding = max(ARUCO_MASK_MIN_PADDING,
+                          int(ceil(float(max(high - low)) * ARUCO_MASK_PADDING)))
+            left, top = np.floor(low - padding).astype(int)
+            right, bottom = np.ceil(high + padding).astype(int)
+            bottom = int(ceil(high[1] + max(ARUCO_MASK_MIN_PADDING,
+                                          float(high[1] - low[1]) * ARUCO_MASK_BOTTOM_PADDING)))
+            left, right = max(0, left), min(w - 1, right)
+            top, bottom = max(0, top), min(h - 1, bottom)
+            cv2.rectangle(allowed, (left, top), (right, bottom), 0, -1)
+            self.exclusion_rectangles.append(((left, top), (right, bottom)))
+        return allowed
+
+    def draw_exclusions(self, frame):
+        for start, end in self.exclusion_rectangles:
+            cv2.rectangle(frame, start, end, (255, 0, 255), 2)
