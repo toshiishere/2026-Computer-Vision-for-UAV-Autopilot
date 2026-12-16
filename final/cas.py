@@ -5,9 +5,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .config import (
-    FACE_HEIGHT_RATIO, FACE_WIDTH_CM, FACE_WIDTH_RATIO,
-)
+from .config import FACE_HEIGHT_CM, FACE_HEIGHT_RATIO, FACE_WIDTH_CM, FACE_WIDTH_RATIO
 
 
 @dataclass(frozen=True)
@@ -22,6 +20,14 @@ class FaceDistance:
     def __init__(self, intrinsic, distortion):
         self.intrinsic = intrinsic
         self.distortion = distortion
+        half_model_width = FACE_WIDTH_CM / 2
+        half_model_height = FACE_HEIGHT_CM / 2
+        self.model_corners = np.array([
+            [-half_model_width, -half_model_height, 0],
+            [half_model_width, -half_model_height, 0],
+            [half_model_width, half_model_height, 0],
+            [-half_model_width, half_model_height, 0],
+        ], dtype=np.float64)
         cascade_path = Path(cv2.data.haarcascades) / 'haarcascade_frontalface_default.xml'
         self.cascade = cv2.CascadeClassifier(str(cascade_path))
         if self.cascade.empty():
@@ -29,21 +35,29 @@ class FaceDistance:
 
     def measure_box(self, box):
         x, y, width, height = map(float, box)
+        if not np.all(np.isfinite([x, y, width, height])) or min(width, height) <= 0:
+            return None
         center_x, center_y = x + width / 2, y + height / 2
         half_width = width * FACE_WIDTH_RATIO / 2
-        top_y = center_y - height * FACE_HEIGHT_RATIO / 2
-        points = np.array([[center_x - half_width, center_y],
-                           [center_x + half_width, center_y],
-                           [center_x, center_y], [center_x, top_y]], dtype=np.float64)
-        left, right, center, top = cv2.undistortPoints(
-            points.reshape(-1, 1, 2), self.intrinsic, self.distortion).reshape(-1, 2)
-        # Normalized width equals undistorted pixel width divided by focal length.
-        normalized_width = abs(right[0] - left[0])
-        if not np.all(np.isfinite([left, right, center, top])) or normalized_width <= 0:
+        half_height = height * FACE_HEIGHT_RATIO / 2
+        image_corners = np.array([
+            [center_x - half_width, center_y - half_height],
+            [center_x + half_width, center_y - half_height],
+            [center_x + half_width, center_y + half_height],
+            [center_x - half_width, center_y + half_height],
+        ], dtype=np.float64)
+        # Use the planar face model and corrected rectangle from the original demo.
+        found, rotation_vector, translation = cv2.solvePnP(
+            self.model_corners, image_corners, self.intrinsic, self.distortion,
+            flags=cv2.SOLVEPNP_IPPE)
+        if not found or not (np.all(np.isfinite(rotation_vector)) and np.all(np.isfinite(translation))):
             return None
-        distance = FACE_WIDTH_CM / normalized_width
-        return FaceMeasurement(distance, center[0] * distance, center[1] * distance,
-                               top[1] * distance)
+        right, down, depth = map(float, translation.reshape(3))
+        if depth <= 0:
+            return None
+        rotation, _ = cv2.Rodrigues(rotation_vector)
+        top_down = down - rotation[1, 1] * FACE_HEIGHT_CM / 2
+        return FaceMeasurement(depth, right, down, float(top_down))
 
     def detect(self, frame):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)

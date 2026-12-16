@@ -31,6 +31,7 @@ ARUCO_MASK_HOLD = 0.3  # Retain exclusions briefly across missed detections.
 
 # Face measurements shared by Phases 1 and 3
 FACE_WIDTH_CM = 14.0
+FACE_HEIGHT_CM = 18.0
 FACE_WIDTH_RATIO = 0.75
 FACE_HEIGHT_RATIO = 0.95
 
