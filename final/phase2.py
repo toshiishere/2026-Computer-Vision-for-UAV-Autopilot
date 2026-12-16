@@ -1,13 +1,13 @@
 """Phase 2: align at the wall, acquire the line, follow it, and align at the exit."""
 from collections import deque
 import math
-from math import atan2, degrees, isfinite
+from math import isfinite
 from time import monotonic
 
 import cv2
 import numpy as np
 
-from .aruco_alignment import ARUCO_ALIGN_DISTANCE_CM, ARUCO_ALIGN_HOLD_FRAMES, AlignController, STOP
+from .aruco_alignment import ARUCO_ALIGN_HOLD_FRAMES, WALL_ENTRY_MARKER_ID, AlignController, STOP, align_marker
 
 # circular 
 GAUSSIAN_BLUR_SIZE = 5
@@ -314,7 +314,6 @@ class ChristmasFollower:
         return False
 
 
-WALL_ENTRY_MARKER_ID = 2
 WALL_EXIT_MARKER_ID = 4
 LINE_SEARCH_UP_SPEED = 10
 LINE_SEARCH_TIMEOUT_SECONDS = 3.0
@@ -327,25 +326,28 @@ class Phase2:
         self.alignment = AlignController()
         self.reset()
 
-    def reset(self, skip_entry_alignment=False):
+    def reset(self, skip_entry_alignment=False, entry_aligned_at=None):
         self.step = 'follow_wall' if skip_entry_alignment else 'align_entry'
         self.aligned_frames = 0
         self.alignment.reset()
         self.follower.reset()
         self.state_packet = None
         self.state_time = None
-        self.line_search_started = None
+        self.line_search_started = entry_aligned_at
+        if entry_aligned_at is not None:
+            self.step = 'seek_line'
         self.aruco_ms = self.line_ms = 0.0
-        self.aruco_vision.recent.clear()
+        if entry_aligned_at is None:
+            self.aruco_vision.recent.clear()
 
     def update(self, frame, now):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         marker_id = WALL_ENTRY_MARKER_ID if self.step == 'align_entry' else WALL_EXIT_MARKER_ID
         started = monotonic()
-        pose, corners, ids = self.aruco_vision.detect(gray, marker_id, now)
+        detection = self.aruco_vision.detect(gray, marker_id, now)
         self.aruco_ms = (monotonic() - started) * 1000
         self.line_ms = 0.0
-        if pose is not None and self.step == 'follow_wall':
+        if detection[0] is not None and self.step == 'follow_wall':
             self.step = 'align_exit'
             self.alignment.reset()
 
@@ -364,22 +366,8 @@ class Phase2:
                     return STOP, False, 'Line search timed out - hover'
             return command, False, f'Following {self.follower.route} | Stage {self.follower.stage}'
 
-        if ids is not None:
-            cv2.aruco.drawDetectedMarkers(frame, corners, ids)
-        if pose is None:
-            self.reset_alignment()
-            return STOP, False, f'Marker {marker_id} missing - hover'
-        rotation_vector, position = pose
-        if not (np.all(np.isfinite(position)) and np.all(np.isfinite(rotation_vector))) or position[2] <= 0:
-            self.reset_alignment()
-            return STOP, False, 'Invalid marker pose - hover'
-        rotation, _ = cv2.Rodrigues(rotation_vector)
-        normal = rotation[:, 2]
-        if normal[2] < 0:
-            normal = -normal
-        cv2.drawFrameAxes(frame, self.aruco_vision.intrinsic, self.aruco_vision.distortion,
-                          rotation_vector, position, self.aruco_vision.size / 2)
-        command, aligned = self.alignment.velocity(position, normal, target_y=0)
+        command, aligned, status = align_marker(
+            frame, marker_id, detection, self.aruco_vision, self.alignment)
         self.aligned_frames = self.aligned_frames + 1 if aligned else 0
         if self.aligned_frames >= ARUCO_ALIGN_HOLD_FRAMES:
             self.reset_alignment()
@@ -388,10 +376,7 @@ class Phase2:
             self.step = 'seek_line'
             self.line_search_started = now
             return STOP, False, f'Aligned with entry marker {marker_id}'
-        heading = degrees(atan2(normal[0], normal[2]))
-        distance = float(np.dot(position, normal))
-        return command, False, (f'Align ID {marker_id} | Plane {distance:.1f}/{ARUCO_ALIGN_DISTANCE_CM:g} cm'
-                                f' | Yaw {heading:.1f} deg | Height error {-position[1]:.1f} cm')
+        return command, False, status
 
     def reset_alignment(self):
         self.aligned_frames = 0

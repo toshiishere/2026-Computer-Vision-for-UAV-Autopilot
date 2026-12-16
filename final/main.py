@@ -7,16 +7,19 @@ import ctypes
 import logging
 import sys
 from ctypes import wintypes
+from datetime import datetime
 from math import isfinite
 from pathlib import Path
 from time import monotonic
 
 import cv2
+import numpy as np
 
 if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from final.aruco_alignment import ARUCO_MARKER_SIZE_CM, ArucoVision, STOP, load_calibration
+from final.cas import FaceDistance
 from final.phase1 import Phase1
 from final.phase2 import DEFAULT_ROUTE, ROUTE_ORIENTATION, Phase2
 from final.phase3 import Phase3
@@ -25,6 +28,9 @@ from final.phase4 import Phase4
 FRAME_TIMEOUT = 0.3
 MANUAL_TIMEOUT = 0.3
 MANUAL_CONTROL_SPEED = 20
+RECORD_DIRECTORY = Path(__file__).resolve().parents[1] / 'record'
+RECORD_FPS = 25
+KEY_DISPLAY_SECONDS = 1.0
 MANUAL_DIRECTIONS = {
     ord('w'): (0, 1, 0, 0), ord('s'): (0, -1, 0, 0),
     ord('a'): (-1, 0, 0, 0), ord('d'): (1, 0, 0, 0),
@@ -72,6 +78,71 @@ class RCLogFilter(logging.Filter):
                     record.getMessage().startswith("Send command (no response expected): 'rc "))
 
 
+class RunRecording:
+    def __init__(self):
+        timestamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')
+        self.path = RECORD_DIRECTORY / f'final_{timestamp}.mp4'
+        self.writer = None
+        self.failed = False
+
+    def write(self, frame, now, last=False):
+        if self.failed:
+            return
+        if self.writer is None:
+            self.size = (frame.shape[1], frame.shape[0])
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                self.writer = cv2.VideoWriter(str(self.path), cv2.VideoWriter_fourcc(*'mp4v'),
+                                              RECORD_FPS, self.size)
+                if not self.writer.isOpened():
+                    raise OSError('MP4 encoder could not be opened')
+            except (OSError, cv2.error) as error:
+                self.close()
+                self.failed = True
+                print(f'Recording unavailable: {error}', file=sys.stderr)
+                return
+            self.started = now
+            self.frames_written = 0
+            self.previous = None
+            print(f'Recording: {self.path}')
+
+        if (frame.shape[1], frame.shape[0]) != self.size:
+            frame = cv2.resize(frame, self.size)
+        # Fill elapsed recording time with the last view when the UI stalls.
+        frame_index = int((now - self.started) * RECORD_FPS)
+        try:
+            while self.frames_written < frame_index:
+                self.writer.write(self.previous)
+                self.frames_written += 1
+            if last or self.frames_written == frame_index:
+                self.writer.write(frame)
+                self.frames_written += 1
+        except cv2.error as error:
+            self.close()
+            self.failed = True
+            print(f'Recording stopped: {error}', file=sys.stderr)
+        self.previous = frame
+
+    def close(self):
+        if self.writer is not None:
+            self.writer.release()
+            self.writer = None
+
+
+def draw_key_overlay(frame, movement_keys, last_key_label):
+    labels = sorted(chr(key).upper() for key in movement_keys)
+    if last_key_label and last_key_label not in labels:
+        labels.append(last_key_label)
+    if not labels:
+        return
+    label = 'Keys: ' + ' + '.join(labels)
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    (width, height), baseline = cv2.getTextSize(label, font, 0.6, 2)
+    x = max(8, frame.shape[1] - width - 14)
+    cv2.rectangle(frame, (x - 6, 8), (frame.shape[1] - 8, 20 + height + baseline), (0, 0, 0), -1)
+    cv2.putText(frame, label, (x, 15 + height), font, 0.6, (0, 255, 255), 2)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     calibration_path = Path(__file__).resolve().with_name('camera.xml')
@@ -86,8 +157,11 @@ def main():
 
     from djitellopy import Tello
 
-    wall_phase = Phase2(ArucoVision(intrinsic, distortion, args.marker_size), args.route)
-    phases = (Phase1(), wall_phase, Phase3(), Phase4())
+    aruco_vision = ArucoVision(intrinsic, distortion, args.marker_size)
+    face_distance = FaceDistance(intrinsic, distortion)
+    face_phase = Phase1(face_distance, aruco_vision)
+    wall_phase = Phase2(aruco_vision, args.route)
+    phases = (face_phase, wall_phase, Phase3(face_distance), Phase4())
     phase_index = 0
     mission_active = False
     command = STOP
@@ -98,6 +172,10 @@ def main():
     vision_ms = frame_gap_ms = 0.0
     window = 'Final mission'
     keyboard = ManualKeyboard(window)
+    recording = RunRecording()
+    last_key_label = ''
+    key_label_until = 0.0
+    waiting_frame = np.zeros((720, 960, 3), np.uint8)
     drone = Tello()
     rc_filter = RCLogFilter()
     drone.LOGGER.addFilter(rc_filter)
@@ -108,15 +186,19 @@ def main():
         drone.streamon()
         reader = drone.get_frame_read()
         cv2.namedWindow(window)
+        cv2.imshow(window, waiting_frame)
+        recording.write(waiting_frame, monotonic())
         while True:
             key = cv2.waitKey(20)
             key = key & 0xff if key >= 0 else -1
             if ord('A') <= key <= ord('Z'):
                 key += 32
             now = monotonic()
-            if key in (ord('q'), 27):
-                break
+            quit_requested = key in (ord('q'), 27)
             movement_keys = keyboard.movement_keys(key, now)
+            show_key_press = key == 27 or 32 <= key < 127
+            if show_key_press:
+                last_key_label = {27: 'Esc', 32: 'Space'}.get(key, chr(key).upper())
             if not movement_keys:
                 ignore_held_movement = False
             if key in map(ord, '1tf23 '):
@@ -145,21 +227,27 @@ def main():
                 status = 'Manual control'
 
             now = monotonic()
-            source = reader.frame
+            source = None if quit_requested else reader.frame
             if source is not None and source.size and source is not previous_frame:
                 frame_gap = now - last_frame_time
                 frame_gap_ms = frame_gap * 1000
                 previous_frame, last_frame_time = source, now
                 frame = cv2.cvtColor(source, cv2.COLOR_RGB2BGR)
                 if mission_active and drone.is_flying:
-                    if frame_gap > FRAME_TIMEOUT and phases[phase_index] is wall_phase:
-                        wall_phase.reset_alignment()
+                    if frame_gap > FRAME_TIMEOUT:
+                        if phases[phase_index] is face_phase:
+                            face_phase.reset_tracking()
+                        elif phases[phase_index] is wall_phase:
+                            wall_phase.reset_alignment()
                     command, phase_complete, status = phases[phase_index].update(frame, now)
                     if phase_complete and monotonic() - now <= FRAME_TIMEOUT:
                         command = STOP
                         if phase_index + 1 < len(phases):
                             phase_index += 1
-                            phases[phase_index].reset()
+                            if phases[phase_index] is wall_phase:
+                                wall_phase.reset(entry_aligned_at=monotonic())
+                            else:
+                                phases[phase_index].reset()
                             status = f'Entering Phase {phase_index + 1}'
                         else:
                             drone.send_rc_control(*STOP)
@@ -175,12 +263,12 @@ def main():
                 command = STOP
                 if phases[phase_index] is wall_phase:
                     wall_phase.reset_alignment()
-            if drone.is_flying:
+            if drone.is_flying and not quit_requested:
                 if mission_active and phases[phase_index] is wall_phase:
                     command = wall_phase.check_telemetry(drone.get_current_state(), now, command)
                 drone.send_rc_control(*command)
-            if frame is not None:
-                display = frame.copy()
+            display = (frame if frame is not None else waiting_frame).copy()
+            if not quit_requested:
                 hud = [f'Phase {phase_index + 1} | {status}',
                        '1: mission | T/F: Phase 2 practice | Space: hover | 2: land | Q: quit',
                        f'RC LR/FB/UD/YAW {command if drone.is_flying else STOP}']
@@ -190,13 +278,18 @@ def main():
                 for index, line in enumerate(hud + [timing]):
                     cv2.putText(display, line, (10, 25 + index * 24), cv2.FONT_HERSHEY_SIMPLEX,
                                 0.5, (0, 255, 0), 2)
-                cv2.imshow(window, display)
-            if cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
+            if show_key_press:
+                key_label_until = now + KEY_DISPLAY_SECONDS
+            draw_key_overlay(display, movement_keys, last_key_label if now < key_label_until else '')
+            recording.write(display, monotonic(), last=quit_requested)
+            if quit_requested or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                 break
+            cv2.imshow(window, display)
     except KeyboardInterrupt:
         pass
     finally:
         try:
+            recording.close()
             if drone.is_flying:
                 try:
                     drone.send_rc_control(*STOP)

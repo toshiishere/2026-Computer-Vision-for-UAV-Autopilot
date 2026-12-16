@@ -7,6 +7,7 @@ import numpy as np
 
 STOP = (0, 0, 0, 0)
 ARUCO_MARKER_SIZE_CM = 15.0
+WALL_ENTRY_MARKER_ID = 2
 ARUCO_ALIGN_DISTANCE_CM = 100.0
 ARUCO_ALIGN_POSITION_DEADBAND = 3.0
 ARUCO_ALIGN_VERTICAL_DEADBAND = 3.0
@@ -214,3 +215,28 @@ class ArucoVision:
     def draw_exclusions(self, frame):
         for start, end in self.exclusion_rectangles:
             cv2.rectangle(frame, start, end, (255, 0, 255), 2)
+
+
+def align_marker(frame, marker_id, detection, vision, controller):
+    """Draw the current detection and calculate alignment for its target pose."""
+    pose, corners, ids = detection
+    if ids is not None:
+        cv2.aruco.drawDetectedMarkers(frame, corners, ids)
+    if pose is None:
+        controller.reset()
+        return STOP, False, f'Marker {marker_id} missing - hover'
+    rotation_vector, position = pose
+    if not (np.all(np.isfinite(position)) and np.all(np.isfinite(rotation_vector))) or position[2] <= 0:
+        controller.reset()
+        return STOP, False, 'Invalid marker pose - hover'
+    rotation, _ = cv2.Rodrigues(rotation_vector)
+    normal = rotation[:, 2]
+    if normal[2] < 0:
+        normal = -normal
+    cv2.drawFrameAxes(frame, vision.intrinsic, vision.distortion,
+                      rotation_vector, position, vision.size / 2)
+    command, aligned = controller.velocity(position, normal, target_y=0)
+    heading = degrees(atan2(normal[0], normal[2]))
+    distance = float(np.dot(position, normal))
+    return command, aligned, (f'Align ID {marker_id} | Plane {distance:.1f}/{ARUCO_ALIGN_DISTANCE_CM:g} cm'
+                              f' | Yaw {heading:.1f} deg | Height error {-position[1]:.1f} cm')
