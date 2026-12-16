@@ -160,8 +160,9 @@ def main():
     face_distance = FaceDistance(intrinsic, distortion)
     face_phase = Phase1(face_distance, aruco_vision)
     wall_phase = Phase2(aruco_vision, args.route)
+    table_phase = Phase3(face_distance)
     landing_phase = Phase4(aruco_vision)
-    phases = (face_phase, wall_phase, Phase3(face_distance), landing_phase)
+    phases = (face_phase, wall_phase, table_phase, landing_phase)
     phase_index = 0
     mission_active = False
     paused_since = None
@@ -242,6 +243,8 @@ def main():
                 elif phases[phase_index] is wall_phase:
                     wall_phase.reset_alignment()
                     wall_phase.follower.descent.reset()
+                elif phases[phase_index] is table_phase:
+                    table_phase.resume(now, paused_since)
                 elif phases[phase_index] is landing_phase:
                     landing_phase.reset()
                 mission_active = True
@@ -268,9 +271,15 @@ def main():
                             face_phase.reset_tracking()
                         elif phases[phase_index] is wall_phase:
                             wall_phase.reset_alignment()
+                        elif phases[phase_index] is table_phase:
+                            table_phase.reset_tracking()
                         elif phases[phase_index] is landing_phase:
                             landing_phase.reset()
-                    command, phase_complete, status = phases[phase_index].update(frame, now)
+                    phase = phases[phase_index]
+                    if phase is table_phase:
+                        command, phase_complete, status = phase.update(frame, now, drone.get_current_state())
+                    else:
+                        command, phase_complete, status = phase.update(frame, now)
                     if phase_complete and monotonic() - now <= FRAME_TIMEOUT:
                         command = STOP
                         if phase_index + 1 < len(phases):
@@ -296,6 +305,8 @@ def main():
             if drone.is_flying and not quit_requested:
                 if mission_active and phases[phase_index] is wall_phase:
                     command = wall_phase.check_telemetry(drone.get_current_state(), now, command)
+                elif mission_active and phases[phase_index] is table_phase and not table_phase.telemetry_fresh(now):
+                    command = STOP
                 drone.send_rc_control(*command)
             display = (frame if frame is not None else waiting_frame).copy()
             if not quit_requested:

@@ -26,3 +26,6 @@ class Phase4:
             target_distance=LANDING_ALIGNMENT_DISTANCE_CM)
         self.aligned_frames = self.aligned_frames + 1 if aligned else 0
         return command, self.aligned_frames >= ARUCO_ALIGN_HOLD_FRAMES, status
+
+
+in phase 4, after aligned with face in phase 3, it should turn right for 90 degree and decend until 50 center from the ground. then go through and below the board, then get its height again(with max of 150 cm from ground). during escalating, it should see two aruco with ID 3. then depending on the DEFAULT_ROUTE, which should be inter-phase variable, it would decide its landing direction. if snorlax it should align with the left aruco, while ginger to align with the right aruco.
