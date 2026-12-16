@@ -316,7 +316,6 @@ class ChristmasFollower:
 
 WALL_EXIT_MARKER_ID = 4
 LINE_SEARCH_UP_SPEED = 10
-LINE_SEARCH_TIMEOUT_SECONDS = 3.0
 
 
 class Phase2:
@@ -326,18 +325,17 @@ class Phase2:
         self.alignment = AlignController()
         self.reset()
 
-    def reset(self, skip_entry_alignment=False, entry_aligned_at=None):
+    def reset(self, skip_entry_alignment=False, entry_aligned=False):
         self.step = 'follow_wall' if skip_entry_alignment else 'align_entry'
         self.aligned_frames = 0
         self.alignment.reset()
         self.follower.reset()
         self.state_packet = None
         self.state_time = None
-        self.line_search_started = entry_aligned_at
-        if entry_aligned_at is not None:
+        if entry_aligned:
             self.step = 'seek_line'
         self.aruco_ms = self.line_ms = 0.0
-        if entry_aligned_at is None:
+        if not entry_aligned:
             self.aruco_vision.recent.clear()
 
     def update(self, frame, now):
@@ -360,10 +358,8 @@ class Phase2:
             if self.step == 'seek_line':
                 if command != STOP:
                     self.step = 'follow_wall'
-                elif now - self.line_search_started < LINE_SEARCH_TIMEOUT_SECONDS:
-                    return (0, 0, LINE_SEARCH_UP_SPEED, 0), False, 'Climbing to find the wall line'
                 else:
-                    return STOP, False, 'Line search timed out - hover'
+                    return (0, 0, LINE_SEARCH_UP_SPEED, 0), False, 'Climbing to find the wall line'
             return command, False, f'Following {self.follower.route} | Stage {self.follower.stage}'
 
         command, aligned, status = align_marker(
@@ -374,7 +370,6 @@ class Phase2:
             if self.step == 'align_exit':
                 return STOP, True, f'Aligned with exit marker {marker_id}'
             self.step = 'seek_line'
-            self.line_search_started = now
             return STOP, False, f'Aligned with entry marker {marker_id}'
         return command, False, status
 
