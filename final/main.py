@@ -1,6 +1,6 @@
 """Final mission. Press 1 to take off and hover, Enter to start or resume,
-T for Phase 2 alignment,
-or F for Phase 2 line following while airborne. Space/3 hovers, 2 lands,
+T/F for Phase 2 alignment, or 4 then Enter to practice Phase 4 while airborne.
+Space/3 hovers, 2 lands,
 and Q/Esc quits. W/S/A/D/Z/X/C/V provide manual controls.
 """
 import argparse
@@ -162,7 +162,8 @@ def main():
     face_distance = FaceDistance(intrinsic, distortion)
     face_phase = Phase1(face_distance, aruco_vision)
     wall_phase = Phase2(aruco_vision, args.route)
-    phases = (face_phase, wall_phase, Phase3(face_distance), Phase4())
+    landing_phase = Phase4(aruco_vision)
+    phases = (face_phase, wall_phase, Phase3(face_distance), landing_phase)
     phase_index = 0
     mission_active = False
     paused_since = None
@@ -203,7 +204,7 @@ def main():
                 last_key_label = {10: 'Enter', 13: 'Enter', 27: 'Esc', 32: 'Space'}.get(key, chr(key).upper())
             if not movement_keys:
                 ignore_held_movement = False
-            if key in map(ord, '1tf23 '):
+            if key in map(ord, '1tf234 '):
                 if mission_active:
                     paused_since = now
                 mission_active = False
@@ -222,9 +223,14 @@ def main():
                     status = 'Paused | Position manually, then press Enter'
                 elif key in (ord('t'), ord('f')) and drone.is_flying:
                     phase_index = 1
-                    wall_phase.reset(skip_entry_alignment=key == ord('f'))
+                    wall_phase.reset()
                     mission_active = True
                     paused_since = None
+                elif key == ord('4') and drone.is_flying:
+                    phase_index = 3
+                    landing_phase.reset()
+                    paused_since = None
+                    status = 'Phase 4 practice | Enter to start'
                 elif key == ord('2') and drone.is_flying:
                     drone.land()
                     status = 'Landed'
@@ -238,6 +244,8 @@ def main():
                 elif phases[phase_index] is wall_phase:
                     wall_phase.reset_alignment()
                     wall_phase.follower.descent.reset()
+                elif phases[phase_index] is landing_phase:
+                    landing_phase.reset()
                 mission_active = True
                 paused_since = None
                 status = 'Resumed'
@@ -262,15 +270,14 @@ def main():
                             face_phase.reset_tracking()
                         elif phases[phase_index] is wall_phase:
                             wall_phase.reset_alignment()
+                        elif phases[phase_index] is landing_phase:
+                            landing_phase.reset()
                     command, phase_complete, status = phases[phase_index].update(frame, now)
                     if phase_complete and monotonic() - now <= FRAME_TIMEOUT:
                         command = STOP
                         if phase_index + 1 < len(phases):
                             phase_index += 1
-                            if phases[phase_index] is wall_phase:
-                                wall_phase.reset(entry_aligned=True)
-                            else:
-                                phases[phase_index].reset()
+                            phases[phase_index].reset()
                             status = f'Entering Phase {phase_index + 1}'
                         else:
                             drone.send_rc_control(*STOP)
@@ -286,6 +293,8 @@ def main():
                 command = STOP
                 if phases[phase_index] is wall_phase:
                     wall_phase.reset_alignment()
+                elif phases[phase_index] is landing_phase:
+                    landing_phase.reset()
             if drone.is_flying and not quit_requested:
                 if mission_active and phases[phase_index] is wall_phase:
                     command = wall_phase.check_telemetry(drone.get_current_state(), now, command)
@@ -293,7 +302,7 @@ def main():
             display = (frame if frame is not None else waiting_frame).copy()
             if not quit_requested:
                 hud = [f'Phase {phase_index + 1} | {status}',
-                       '1: takeoff | Enter: start/resume | T/F: Phase 2 practice | Space: pause | 2: land | Q: quit',
+                       '1: takeoff | Enter: start/resume | T/F: Phase 2 | 4: Phase 4 | Space: pause | 2: land | Q: quit',
                        f'RC LR/FB/UD/YAW {command if drone.is_flying else STOP}']
                 timing = f'Vision {vision_ms:.1f} ms | Frame gap {frame_gap_ms:.1f} ms'
                 if mission_active and phases[phase_index] is wall_phase:

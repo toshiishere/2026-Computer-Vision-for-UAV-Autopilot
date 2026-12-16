@@ -325,18 +325,15 @@ class Phase2:
         self.alignment = AlignController()
         self.reset()
 
-    def reset(self, skip_entry_alignment=False, entry_aligned=False):
-        self.step = 'follow_wall' if skip_entry_alignment else 'align_entry'
+    def reset(self):
+        self.step = 'align_entry'
         self.aligned_frames = 0
         self.alignment.reset()
         self.follower.reset()
         self.state_packet = None
         self.state_time = None
-        if entry_aligned:
-            self.step = 'seek_line'
         self.aruco_ms = self.line_ms = 0.0
-        if not entry_aligned:
-            self.aruco_vision.recent.clear()
+        self.aruco_vision.recent.clear()
 
     def update(self, frame, now):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
