@@ -29,14 +29,14 @@ from lab11.christmax import (
 # Copied from midterm/mission_test.py, including all alignment parameters.
 MARKER_LENGTH = 15.0
 TARGET_DISTANCE_3 = 100.0
-MAX_SPEED = 30
+MAX_SPEED = 50
 DEADBAND = 3.0
-M45_TARGET_DISTANCE = 150.0
-M45_DEADBAND = 3.0
-M45_MAX_SPEED = 30
+ARUCO_ALIGN_DEFAULT_DISTANCE = 150.0
+ARUCO_ALIGN_POSITION_DEADBAND = 3.0
+ARUCO_ALIGN_MAX_HORIZONTAL_SPEED = 30
 ALIGN_HOLD_FRAMES = 3
-M45_YAW_DEADBAND = 3.0
-M45_MAX_YAW_SPEED = 30
+ARUCO_ALIGN_YAW_DEADBAND = 3.0
+ARUCO_ALIGN_MAX_YAW_SPEED = 30
 ALIGN_YAW_KP = 0.4
 TARGET_DISTANCE = TARGET_DISTANCE_3
 
@@ -96,7 +96,7 @@ class AlignController:
             pid.initialize(now)
         self.ready = False
 
-    def velocity(self, position, normal, target_distance=M45_TARGET_DISTANCE,
+    def velocity(self, position, normal, target_distance=ARUCO_ALIGN_DEFAULT_DISTANCE,
                  target_y=None):
         """Return (RC, aligned), using the plane normal in camera coordinates.
 
@@ -139,8 +139,8 @@ class AlignController:
             self.ready = True
 
         speeds = []
-        tolerances = (M45_DEADBAND, M45_DEADBAND, M45_YAW_DEADBAND)
-        limits = (M45_MAX_SPEED, M45_MAX_SPEED, M45_MAX_YAW_SPEED)
+        tolerances = (ARUCO_ALIGN_POSITION_DEADBAND, ARUCO_ALIGN_POSITION_DEADBAND, ARUCO_ALIGN_YAW_DEADBAND)
+        limits = (ARUCO_ALIGN_MAX_HORIZONTAL_SPEED, ARUCO_ALIGN_MAX_HORIZONTAL_SPEED, ARUCO_ALIGN_MAX_YAW_SPEED)
         if target_y is not None:
             tolerances += (DEADBAND,)
             limits += (MAX_SPEED,)
