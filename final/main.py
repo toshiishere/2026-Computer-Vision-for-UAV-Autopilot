@@ -28,7 +28,8 @@ from final.phase4 import Phase4
 
 from final.config import (
     ARUCO_MARKER_SIZE_CM, CALIBRATION_PATH, DEFAULT_ROUTE, FRAME_TIMEOUT, KEY_DISPLAY_SECONDS,
-    MANUAL_CONTROL_SPEED, MANUAL_TIMEOUT, RECORD_DIRECTORY, RECORD_FPS, ROUTE_ORIENTATION,
+    MANUAL_CONTROL_SPEED, MANUAL_TIMEOUT, RC_HOVER_VERTICAL_OFFSET, RECORD_DIRECTORY,
+    RECORD_FPS, ROUTE_ORIENTATION,
 )
 
 MANUAL_DIRECTIONS = {
@@ -41,8 +42,13 @@ MANUAL_DIRECTIONS = {
 
 def manual_velocity(keys):
     directions = [MANUAL_DIRECTIONS[key] for key in keys]
-    return tuple(max(-100, min(100, MANUAL_CONTROL_SPEED * sum(axis)))
+    return tuple(round(max(-100, min(100, MANUAL_CONTROL_SPEED * sum(axis))))
                  for axis in zip(STOP, *directions))
+
+
+def with_hover_trim(command):
+    lr, fb, ud, yaw = command
+    return lr, fb, max(-100, min(100, ud + RC_HOVER_VERTICAL_OFFSET)), yaw
 
 
 class ManualKeyboard:
@@ -162,11 +168,13 @@ def main():
     wall_phase = Phase2(aruco_vision, args.route)
     table_phase = Phase3(face_distance)
     landing_phase = Phase4(aruco_vision)
+    height_phases = (face_phase, table_phase)
     phases = (face_phase, wall_phase, table_phase, landing_phase)
     phase_index = 0
     mission_active = False
     paused_since = None
     command = STOP
+    hover = with_hover_trim(STOP)
     ignore_held_movement = False
     previous_frame = frame = None
     last_frame_time = monotonic()
@@ -212,7 +220,7 @@ def main():
                 ignore_held_movement = bool(movement_keys)
                 status = 'Paused'
                 if drone.is_flying:
-                    drone.send_rc_control(*STOP)
+                    drone.send_rc_control(*hover)
                 if key == ord('1'):
                     if not drone.is_flying:
                         drone.takeoff()
@@ -236,15 +244,11 @@ def main():
             elif key in (10, 13) and drone.is_flying and not mission_active:
                 keyboard.recent.clear()
                 ignore_held_movement = bool(movement_keys)
-                if phases[phase_index] is face_phase:
-                    face_phase.reset_tracking()
-                    if face_phase.climb_started is not None and paused_since is not None:
-                        face_phase.climb_started += now - paused_since
+                if phases[phase_index] in height_phases:
+                    phases[phase_index].resume(now, paused_since)
                 elif phases[phase_index] is wall_phase:
                     wall_phase.reset_alignment()
                     wall_phase.follower.descent.reset()
-                elif phases[phase_index] is table_phase:
-                    table_phase.resume(now, paused_since)
                 elif phases[phase_index] is landing_phase:
                     landing_phase.reset()
                 mission_active = True
@@ -266,17 +270,15 @@ def main():
                 previous_frame, last_frame_time = source, now
                 frame = cv2.cvtColor(source, cv2.COLOR_RGB2BGR)
                 if mission_active and drone.is_flying:
-                    if frame_gap > FRAME_TIMEOUT:
-                        if phases[phase_index] is face_phase:
-                            face_phase.reset_tracking()
-                        elif phases[phase_index] is wall_phase:
-                            wall_phase.reset_alignment()
-                        elif phases[phase_index] is table_phase:
-                            table_phase.reset_tracking()
-                        elif phases[phase_index] is landing_phase:
-                            landing_phase.reset()
                     phase = phases[phase_index]
-                    if phase is table_phase:
+                    if frame_gap > FRAME_TIMEOUT:
+                        if phase in height_phases:
+                            phase.reset_tracking()
+                        elif phase is wall_phase:
+                            wall_phase.reset_alignment()
+                        elif phase is landing_phase:
+                            landing_phase.reset()
+                    if phase in height_phases:
                         command, phase_complete, status = phase.update(frame, now, drone.get_current_state())
                     else:
                         command, phase_complete, status = phase.update(frame, now)
@@ -287,7 +289,7 @@ def main():
                             phases[phase_index].reset()
                             status = f'Entering Phase {phase_index + 1}'
                         else:
-                            drone.send_rc_control(*STOP)
+                            drone.send_rc_control(*hover)
                             drone.land()
                             mission_active = False
                             status = 'Mission complete'
@@ -302,17 +304,20 @@ def main():
                     wall_phase.reset_alignment()
                 elif phases[phase_index] is landing_phase:
                     landing_phase.reset()
+            rc_command = STOP
             if drone.is_flying and not quit_requested:
-                if mission_active and phases[phase_index] is wall_phase:
+                phase = phases[phase_index]
+                if mission_active and phase is wall_phase:
                     command = wall_phase.check_telemetry(drone.get_current_state(), now, command)
-                elif mission_active and phases[phase_index] is table_phase and not table_phase.telemetry_fresh(now):
+                elif mission_active and phase in height_phases and not phase.telemetry_fresh(now):
                     command = STOP
-                drone.send_rc_control(*command)
+                rc_command = with_hover_trim(command)
+                drone.send_rc_control(*rc_command)
             display = (frame if frame is not None else waiting_frame).copy()
             if not quit_requested:
                 hud = [f'Phase {phase_index + 1} | {status}',
                        '1: takeoff | Enter: start/resume | T/F: Phase 2 | 4: Phase 4 | Space: pause | 2: land | Q: quit',
-                       f'RC LR/FB/UD/YAW {command if drone.is_flying else STOP}']
+                       f'RC LR/FB/UD/YAW {rc_command}']
                 timing = f'Vision {vision_ms:.1f} ms | Frame gap {frame_gap_ms:.1f} ms'
                 if mission_active and phases[phase_index] is wall_phase:
                     timing += f' | ArUco {wall_phase.aruco_ms:.1f} ms | Line {wall_phase.line_ms:.1f} ms'
@@ -333,7 +338,7 @@ def main():
             recording.close()
             if drone.is_flying:
                 try:
-                    drone.send_rc_control(*STOP)
+                    drone.send_rc_control(*hover)
                 finally:
                     drone.land()
         finally:

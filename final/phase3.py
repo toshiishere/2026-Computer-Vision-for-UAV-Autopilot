@@ -1,17 +1,14 @@
 """Phase 3: reverse across the table and line up with the face."""
-from math import isfinite
-from statistics import median
-
 from .aruco_alignment import STOP
-from .cas import FaceDistance
+from .cas import FaceDistance, face_correction
 from .config import (
     FACE_CENTER_TOLERANCE_CM, FACE_DISTANCE_TOLERANCE_CM, FACE_HOLD_FRAMES,
     MIN_FLIGHT_TOF, TABLE_CONFIRM_PACKETS, TABLE_FACE_DISTANCE_CM, TABLE_FLIGHT_HEIGHT_CM,
     TABLE_FLOOR_TOLERANCE_CM, TABLE_HEIGHT_KP, TABLE_HEIGHT_TOLERANCE_CM,
     TABLE_PHASE_TIMEOUT_SECONDS, TABLE_REVERSE_SPEED, TABLE_TOF_DROP_CM,
-    TABLE_VERTICAL_SPEED_LIMIT, TOF_MAX_GAP, TOF_MAX_VALID, TOF_MIN_VALID,
+    TABLE_VERTICAL_SPEED_LIMIT,
 )
-from .phase1 import face_correction
+from .floor_telemetry import FloorTelemetry
 
 
 class Phase3:
@@ -21,17 +18,14 @@ class Phase3:
 
     def reset(self):
         self.started = None
-        self.packet = None
-        self.sample_time = None
-        self.floor_offsets = []
-        self.floor_offset = None
+        self.altitude = FloorTelemetry()
         self.step = 'before_table'
         self.reset_tracking()
 
     def reset_tracking(self):
         self.edge_packets = 0
         self.face_hold_frames = 0
-        self.floor_offsets.clear()
+        self.altitude.reset_reference_samples()
 
     def resume(self, now, paused_since):
         self.reset_tracking()
@@ -39,33 +33,17 @@ class Phase3:
             self.started += now - paused_since
 
     def telemetry_fresh(self, now):
-        return self.sample_time is not None and now - self.sample_time <= TOF_MAX_GAP
+        return self.altitude.fresh(now)
 
     def read_telemetry(self, packet, now):
-        # DJITelloPy replaces the state dict for each received packet.
-        if packet is self.packet:
-            return
         if not self.telemetry_fresh(now):
             self.reset_tracking()
-        self.packet = packet
-        try:
-            tof = float(packet['tof'])
-            barometer_cm = 100 * float(packet['baro'])
-        except (KeyError, TypeError, ValueError, OverflowError):
-            self.sample_time = None
-            return
-        if not TOF_MIN_VALID <= tof <= TOF_MAX_VALID or not isfinite(barometer_cm):
-            self.sample_time = None
-            return
-        self.sample_time, self.tof, self.barometer_cm = now, tof, barometer_cm
-        if self.floor_offset is None:
-            # ID 4 is aligned over bare floor. Anchor the barometer while hovering there.
-            self.floor_offsets.append(tof - barometer_cm)
-            if len(self.floor_offsets) >= TABLE_CONFIRM_PACKETS:
-                self.floor_offset = median(self.floor_offsets)
+        # ID 4 is aligned over bare floor, where the barometer is anchored.
+        had_reference = self.altitude.floor_offset is not None
+        if not self.altitude.update(packet, now) or not had_reference:
             return
 
-        drop = barometer_cm + self.floor_offset - tof
+        drop = self.altitude.height - self.altitude.tof
         if self.step == 'before_table':
             self.confirm_edge(drop >= TABLE_TOF_DROP_CM, 'over_table')
         elif self.step == 'over_table':
@@ -86,14 +64,15 @@ class Phase3:
         if not self.telemetry_fresh(now):
             self.reset_tracking()
             return STOP, False, 'Waiting for Phase 3 telemetry - hover'
-        if self.floor_offset is None:
+        if self.altitude.floor_offset is None:
             return STOP, False, 'Measuring floor height - hover'
 
-        barometric_height = self.barometer_cm + self.floor_offset
-        sees_floor = abs(barometric_height - self.tof) <= TABLE_FLOOR_TOLERANCE_CM
+        barometric_height = self.altitude.height
+        tof = self.altitude.tof
+        sees_floor = abs(barometric_height - tof) <= TABLE_FLOOR_TOLERANCE_CM
         # The short return over the table measures clearance above the tabletop.
-        height = self.tof if sees_floor and self.step != 'over_table' else barometric_height
-        status = f'Height {height:.0f}/{TABLE_FLIGHT_HEIGHT_CM:g} cm | ToF {self.tof:.0f} cm'
+        height = tof if sees_floor and self.step != 'over_table' else barometric_height
+        status = f'Height {height:.0f}/{TABLE_FLIGHT_HEIGHT_CM:g} cm | ToF {tof:.0f} cm'
         if self.step in ('after_table', 'align_face') and sees_floor:
             face = self.face_distance.detect(frame)
             if face is not None:
@@ -104,8 +83,8 @@ class Phase3:
             return STOP, False, f'Waiting for face and clear floor | {status}'
 
         vertical = self.vertical_velocity(TABLE_FLIGHT_HEIGHT_CM - height)
-        reverse = -TABLE_REVERSE_SPEED if self.tof > MIN_FLIGHT_TOF else 0
-        if self.tof <= MIN_FLIGHT_TOF:
+        reverse = -TABLE_REVERSE_SPEED if tof > MIN_FLIGHT_TOF else 0
+        if tof <= MIN_FLIGHT_TOF:
             vertical = max(0, vertical)
         labels = {'before_table': 'Backing toward table', 'over_table': 'Crossing table',
                   'after_table': 'Backing to find face'}
@@ -115,7 +94,7 @@ class Phase3:
         minimum_height = MIN_FLIGHT_TOF + TABLE_HEIGHT_TOLERANCE_CM
         target_height = max(minimum_height, min(TABLE_FLIGHT_HEIGHT_CM, height - face.down_cm))
         vertical = self.vertical_velocity(target_height - height)
-        if vertical < 0 and self.tof <= minimum_height:
+        if vertical < 0 and self.altitude.tof <= minimum_height:
             self.face_hold_frames = 0
             return STOP, False, 'Insufficient clearance to descend - hover'
         command = (

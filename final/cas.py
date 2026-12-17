@@ -5,7 +5,17 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from .config import FACE_HEIGHT_CM, FACE_HEIGHT_RATIO, FACE_WIDTH_CM, FACE_WIDTH_RATIO
+from .config import (
+    FACE_APPROACH_KP, FACE_APPROACH_MAX_SPEED, FACE_HEIGHT_CM, FACE_HEIGHT_RATIO,
+    FACE_WIDTH_CM, FACE_WIDTH_RATIO,
+)
+
+
+def face_correction(error, tolerance):
+    if abs(error) <= tolerance:
+        return 0
+    speed = error * FACE_APPROACH_KP
+    return round(max(-FACE_APPROACH_MAX_SPEED, min(FACE_APPROACH_MAX_SPEED, speed)))
 
 
 @dataclass(frozen=True)
@@ -59,12 +69,17 @@ class FaceDistance:
         top_down = down - rotation[1, 1] * FACE_HEIGHT_CM / 2
         return FaceMeasurement(depth, right, down, float(top_down))
 
-    def detect(self, frame):
+    def detect_box(self, frame):
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         boxes = self.cascade.detectMultiScale(gray, scaleFactor=1.1, minNeighbors=5, minSize=(30, 30))
         if len(boxes) == 0:
             return None
-        box = max(boxes, key=lambda rect: int(rect[2]) * int(rect[3]))
+        return max(boxes, key=lambda rect: int(rect[2]) * int(rect[3]))
+
+    def detect(self, frame):
+        box = self.detect_box(frame)
+        if box is None:
+            return None
         measurement = self.measure_box(box)
         if measurement is not None:
             x, y, width, height = map(int, box)
