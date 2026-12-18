@@ -16,10 +16,12 @@ class Phase3:
         self.face_distance = face_distance
         self.reset()
 
-    def reset(self):
+    def reset(self, stage='before_table'):
+        floor_offset = self.altitude.floor_offset if stage == 'over_table' else None
         self.started = None
         self.altitude = FloorTelemetry()
-        self.step = 'before_table'
+        self.altitude.floor_offset = floor_offset
+        self.step = stage
         self.reset_tracking()
 
     def reset_tracking(self):

@@ -1,0 +1,12 @@
+# Runtime packages for the upstream YOLOv7 checkout. OpenCV and NumPy come
+# from the main project, so this avoids replacing its OpenCV contrib build.
+torch>=2.6
+torchvision>=0.21
+matplotlib
+pandas
+Pillow
+PyYAML
+requests
+scipy
+seaborn
+tqdm

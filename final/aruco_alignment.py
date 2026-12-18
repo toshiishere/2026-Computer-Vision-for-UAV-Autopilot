@@ -18,19 +18,25 @@ STOP = (0, 0, 0, 0)
 class AlignmentPID:
     """Nonblocking PID with one shared monotonic timestamp per control frame."""
 
-    def __init__(self, kP, kI, kD):
+    def __init__(self, kP, kI, kD, derivative_filter_seconds=0.0):
         self.kP, self.kI, self.kD = kP, kI, kD
+        self.derivative_filter_seconds = derivative_filter_seconds
         self.initialize()
 
     def initialize(self, now=None):
         self.previous_time = monotonic() if now is None else now
         self.previous_error = 0.0
         self.integral = 0.0
+        self.derivative = 0.0
 
     def update(self, error, now):
         dt = max(0.0, now - self.previous_time)
         self.integral += error * dt
         derivative = (error - self.previous_error) / dt if dt > 0 else 0.0
+        if self.derivative_filter_seconds and dt > 0:
+            weight = dt / (dt + self.derivative_filter_seconds)
+            derivative = self.derivative + weight * (derivative - self.derivative)
+        self.derivative = derivative
         self.previous_time, self.previous_error = now, error
         return self.kP * error + self.kI * self.integral + self.kD * derivative
 
@@ -38,11 +44,12 @@ class AlignmentPID:
 class AlignController:
     """Align position and yaw to a marker plane."""
 
-    def __init__(self):
-        self.axes = [AlignmentPID(kP=0.7, kI=0.002, kD=0.1),
-                     AlignmentPID(kP=0.7, kI=0.002, kD=0.15),
-                     AlignmentPID(kP=ARUCO_ALIGN_YAW_KP, kI=0.02, kD=0.1),
-                     AlignmentPID(kP=1.0, kI=0.1, kD=0.1)]
+    def __init__(self, gains=None, derivative_filter_seconds=0.0):
+        if gains is None:
+            gains = ((0.7, 0.002, 0.1), (0.7, 0.002, 0.15),
+                     (ARUCO_ALIGN_YAW_KP, 0.02, 0.1), (1.0, 0.1, 0.1))
+        self.axes = [AlignmentPID(*axis_gains, derivative_filter_seconds=derivative_filter_seconds)
+                     for axis_gains in gains]
         self.reset()
 
     def reset(self):

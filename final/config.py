@@ -7,7 +7,7 @@ CALIBRATION_PATH = Path(__file__).resolve().with_name('camera.xml')
 FRAME_TIMEOUT = 0.3
 MANUAL_TIMEOUT = 0.3
 MANUAL_CONTROL_SPEED = 40
-RC_HOVER_VERTICAL_OFFSET = 5
+RC_HOVER_VERTICAL_OFFSET = 3
 RECORD_DIRECTORY = Path(__file__).resolve().parents[1] / 'record'
 RECORD_FPS = 25
 KEY_DISPLAY_SECONDS = 1.0
@@ -37,23 +37,30 @@ FACE_WIDTH_RATIO = 0.75
 FACE_HEIGHT_RATIO = 0.95
 FACE_APPROACH_KP = 0.5
 FACE_CENTER_TOLERANCE_CM = 10.0
+FACE_DISTANCE_TOLERANCE_CM = 10.0
 FACE_APPROACH_MAX_SPEED = 40
 
 # Phase 1: board crossing and wall entry alignment.
 WALL_ENTRY_MARKER_ID = 1  # Also used for Phase 2 entry.
-BOARD_HEIGHT_CM = 170.0
+WALL_ENTRY_FACE_DISTANCE_CM = 100.0
 BOARD_FLIGHT_HEIGHT_CM = 200.0
-BOARD_CLIMB_FORWARD_SPEED = 10
 BOARD_CROSS_SPEED = 40
-BOARD_CROSS_TIMEOUT_SECONDS = 30.0  # Includes the climb.
-BOARD_HEIGHT_TOLERANCE_CM = 10.0
-BOARD_SURFACE_TOLERANCE_CM = 25.0
-BOARD_FLOOR_TOLERANCE_CM = 12.0
-BOARD_CLEAR_PACKETS = 5
-BOARD_MIN_CLEARANCE_CM = 12.0
+BOARD_CROSS_SECONDS = 3.0
+BOARD_CLIMB_TIMEOUT_SECONDS = 30.0
+BOARD_HEIGHT_TOLERANCE_CM = 5.0
 BOARD_VERTICAL_SPEED_LIMIT = 30
-BOARD_HEIGHT_KP = 0.65
-WALL_ENTRY_SEARCH_HEIGHT_CM = 90.0
+BOARD_HEIGHT_KP = 0.55
+# Phase 1 marker PID gains (P, I, D), in lateral, forward, yaw, vertical order.
+WALL_ENTRY_ALIGN_GAINS = ((0.60, 0.0, 0.04), (0.55, 0.0, 0.04),
+                          (0.35, 0.0, 0.035), (0.60, 0.0, 0.05))
+WALL_ENTRY_ALIGN_DERIVATIVE_FILTER_SECONDS = 0.12
+DOLL_WEIGHTS_PATH = Path(__file__).resolve().with_name('best.pt')
+DOLL_YOLOV7_PATH = Path(__file__).resolve().parents[2] / 'yolov7'
+DOLL_CONFIDENCE = 0.25
+DOLL_IMAGE_SIZE = 416
+DOLL_HORIZONTAL_MARGIN = 2.0  # Marker widths on each side of the crop.
+DOLL_VOTE_LIMIT = 10
+DOLL_SAMPLE_INTERVAL = 0.12
 
 # Phase 2: wall line following and exit alignment
 WALL_EXIT_MARKER_ID = 2
@@ -67,7 +74,7 @@ DETECTION_RANGE = 270
 CLUSTER_GAP = 25 # Maximum gap within a group (degrees)
 MIN_CLUSTER_POINTS = 3
 MOVE_SPEED = 15
-DEFAULT_ROUTE = "ginger"  # Can be overridden with main.py --route.
+DEFAULT_ROUTE = "ginger"  # Used for direct Phase 2 practice without a route.
 ROUTE_ORIENTATION = {"snorlax": 135.0, "ginger": 45.0}
 ANGLE_TOLERANCE = 10.0
 HORIZONTAL_TOLERANCE = 15.0  # Local line tangent within 15 degrees of horizontal.
@@ -87,7 +94,6 @@ MIN_FLIGHT_TOF = 30.0    # cm; inhibit downward RC near the floor
 LINE_SEARCH_UP_SPEED = 10
 
 # Phase 3: reverse over the table, then align with the face.
-FACE_DISTANCE_TOLERANCE_CM = 10.0
 FACE_HOLD_FRAMES = 3
 TABLE_FLIGHT_HEIGHT_CM = 150.0
 TABLE_HEIGHT_TOLERANCE_CM = 5.0

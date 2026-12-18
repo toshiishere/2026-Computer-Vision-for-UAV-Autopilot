@@ -276,7 +276,7 @@ class ChristmasFollower:
             for i, text in enumerate((f'{self.route} | Stage {self.stage}{priority_text}',
                                       f'Angle: {angle_text} | Candidates: {len(candidates)}',
                                       self.status)):
-                cv2.putText(output, text, (10, 145 + 25 * i),
+                cv2.putText(output, text, (10, 175 + 25 * i),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
         return command
 
@@ -303,11 +303,22 @@ class Phase2:
         self.alignment = AlignController()
         self.reset()
 
-    def reset(self):
-        self.step = 'align_entry'
+    def select_route(self, route):
+        if route not in ROUTE_ORIENTATION:
+            raise ValueError(f'Unknown route: {route}')
+        if self.follower.route != route:
+            self.follower.route = route
+            self.follower.history_angle = INITIAL_ANGLE
+            self.follower.recent_directions.clear()
+
+    def reset(self, stage='align_entry'):
+        self.step = 'follow_wall' if stage == 'follow_wall_2' else stage
         self.aligned_frames = 0
         self.alignment.reset()
         self.follower.reset()
+        if stage == 'follow_wall_2':
+            self.follower.stage = 2
+            self.follower.status = 'Stage 2 - ready'
         self.state_packet = None
         self.state_time = None
         self.aruco_ms = self.line_ms = 0.0

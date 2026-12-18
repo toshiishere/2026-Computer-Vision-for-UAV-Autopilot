@@ -1,7 +1,7 @@
-"""Final mission. Press 1 to take off and hover, Enter to start or resume,
-T/F for Phase 2 alignment, or 4 then Enter to practice Phase 4 while airborne.
-Space/3 hovers, 2 lands,
-and Q/Esc quits. W/S/A/D/Z/X/C/V provide manual controls.
+"""Final mission. Press 1 to take off and start, or 2 to land.
+3 starts Phase 1, 4 starts Phase 2 ArUco alignment, and 5 and 6 start
+Phase 2 line following at Stages 1 and 2. O forces Ginger and P forces Snorlax.
+Space pauses, Enter resumes, and Q/Esc quits. W/S/A/D/Z/X/C/V move manually.
 """
 import argparse
 import ctypes
@@ -25,12 +25,15 @@ from final.phase1 import Phase1
 from final.phase2 import Phase2
 from final.phase3 import Phase3
 from final.phase4 import Phase4
+from final.phase_controls import PhaseControls
 
 from final.config import (
-    ARUCO_MARKER_SIZE_CM, CALIBRATION_PATH, DEFAULT_ROUTE, FRAME_TIMEOUT, KEY_DISPLAY_SECONDS,
+    ARUCO_MARKER_SIZE_CM, CALIBRATION_PATH, DEFAULT_ROUTE, DOLL_WEIGHTS_PATH, DOLL_YOLOV7_PATH,
+    FRAME_TIMEOUT, KEY_DISPLAY_SECONDS,
     MANUAL_CONTROL_SPEED, MANUAL_TIMEOUT, RC_HOVER_VERTICAL_OFFSET, RECORD_DIRECTORY,
     RECORD_FPS, ROUTE_ORIENTATION,
 )
+from final.doll_vision import DollVote, YoloDollDetector
 
 MANUAL_DIRECTIONS = {
     ord('w'): (0, 1, 0, 0), ord('s'): (0, -1, 0, 0),
@@ -38,6 +41,13 @@ MANUAL_DIRECTIONS = {
     ord('z'): (0, 0, 1.5, 0), ord('x'): (0, 0, -1.5, 0),
     ord('c'): (0, 0, 0, 1), ord('v'): (0, 0, 0, -1),
 }
+STAGE_SHORTCUTS = {
+    ord('3'): (0, 'align_face', 'Phase 1'),
+    ord('4'): (1, 'align_entry', 'Phase 2 | Align entry marker'),
+    ord('5'): (1, 'follow_wall', 'Phase 2 | Follow line - Stage 1'),
+    ord('6'): (1, 'follow_wall_2', 'Phase 2 | Follow line - Stage 2'),
+}
+ROUTE_SHORTCUTS = {ord('o'): 'ginger', ord('p'): 'snorlax'}
 
 
 def manual_velocity(keys):
@@ -153,8 +163,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--calibration', type=Path, default=CALIBRATION_PATH)
     parser.add_argument('--marker-size', type=float, default=ARUCO_MARKER_SIZE_CM)
-    parser.add_argument('--route', choices=ROUTE_ORIENTATION, default=DEFAULT_ROUTE,
-                        help='Select the wall route while doll recognition is being developed.')
+    parser.add_argument('--route', choices=ROUTE_ORIENTATION,
+                        help='Force a Phase 2 route for practice and bypass doll recognition.')
+    parser.add_argument('--doll-weights', type=Path, default=DOLL_WEIGHTS_PATH)
+    parser.add_argument('--yolov7-dir', type=Path, default=DOLL_YOLOV7_PATH)
     args = parser.parse_args()
     if not isfinite(args.marker_size) or args.marker_size <= 0:
         parser.error('--marker-size must be positive and finite')
@@ -164,8 +176,15 @@ def main():
 
     aruco_vision = ArucoVision(intrinsic, distortion, args.marker_size)
     face_distance = FaceDistance(intrinsic, distortion)
-    face_phase = Phase1(face_distance, aruco_vision)
-    wall_phase = Phase2(aruco_vision, args.route)
+    try:
+        doll_detector = YoloDollDetector(args.doll_weights, args.yolov7_dir) if args.route is None else None
+    except (ImportError, OSError, RuntimeError, ValueError) as error:
+        parser.error(f'Doll recognition could not start: {error}. Use --route for practice.')
+    doll_vote = DollVote(doll_detector)
+    if args.route is not None:
+        doll_vote.force_route(args.route)
+    face_phase = Phase1(face_distance, aruco_vision, doll_vote)
+    wall_phase = Phase2(aruco_vision, args.route or DEFAULT_ROUTE)
     table_phase = Phase3(face_distance)
     landing_phase = Phase4(aruco_vision)
     height_phases = (face_phase, table_phase)
@@ -182,6 +201,7 @@ def main():
     vision_ms = frame_gap_ms = 0.0
     window = 'Final mission'
     keyboard = ManualKeyboard(window)
+    controls = PhaseControls()
     recording = RunRecording()
     last_key_label = ''
     key_label_until = 0.0
@@ -196,7 +216,8 @@ def main():
         drone.streamon()
         reader = drone.get_frame_read()
         cv2.namedWindow(window)
-        cv2.imshow(window, waiting_frame)
+        cv2.setMouseCallback(window, controls.on_mouse)
+        cv2.imshow(window, controls.draw(waiting_frame, phase_index, face_phase.step))
         recording.write(waiting_frame, monotonic())
         while True:
             key = cv2.waitKey(20)
@@ -211,7 +232,38 @@ def main():
                 last_key_label = {10: 'Enter', 13: 'Enter', 27: 'Esc', 32: 'Space'}.get(key, chr(key).upper())
             if not movement_keys:
                 ignore_held_movement = False
-            if key in map(ord, '1tf234 '):
+            if key in ROUTE_SHORTCUTS:
+                doll_vote.force_route(ROUTE_SHORTCUTS[key])
+                wall_phase.select_route(doll_vote.route)
+                if phases[phase_index] is wall_phase:
+                    command = STOP
+            selection = controls.take_selection()
+            if selection is not None and not quit_requested:
+                if not drone.is_flying:
+                    status = 'Press 1 to take off before selecting a phase or stage'
+                else:
+                    index, stage, label = selection
+                    phase = phases[index]
+                    if mission_active:
+                        paused_since = now
+                    mission_active = False
+                    keyboard.recent.clear()
+                    ignore_held_movement = bool(movement_keys)
+                    command = STOP
+                    drone.send_rc_control(*hover)
+                    if stage == 'over_table' and table_phase.altitude.floor_offset is None:
+                        status = 'Cross table needs a floor reference | Start Phase 3 over bare floor'
+                    else:
+                        if phase is wall_phase:
+                            wall_phase.select_route(doll_vote.route or DEFAULT_ROUTE)
+                        if stage is None or phase is landing_phase:
+                            phase.reset()
+                        else:
+                            phase.reset(stage)
+                        phase_index = index
+                        paused_since = None
+                        status = f'Selected {label} | Enter to start'
+            elif key in STAGE_SHORTCUTS or key in (ord('2'), ord(' ')) or (key == ord('1') and not drone.is_flying):
                 if mission_active:
                     paused_since = now
                 mission_active = False
@@ -222,26 +274,29 @@ def main():
                 if drone.is_flying:
                     drone.send_rc_control(*hover)
                 if key == ord('1'):
-                    if not drone.is_flying:
-                        drone.takeoff()
-                        phase_index = 0
-                        face_phase.reset()
-                        paused_since = None
-                    status = 'Paused | Position manually, then press Enter'
-                elif key in (ord('t'), ord('f')) and drone.is_flying:
-                    phase_index = 1
-                    wall_phase.reset()
+                    drone.takeoff()
+                    phase_index = 0
+                    face_phase.reset()
+                    table_phase.reset()
                     mission_active = True
                     paused_since = None
-                elif key == ord('4') and drone.is_flying:
-                    phase_index = 3
-                    landing_phase.reset()
-                    paused_since = None
-                    status = 'Phase 4 practice | Enter to start'
+                    status = 'Started Phase 1'
                 elif key == ord('2') and drone.is_flying:
                     drone.land()
                     status = 'Landed'
-            elif key in (10, 13) and drone.is_flying and not mission_active:
+                elif key in STAGE_SHORTCUTS:
+                    if drone.is_flying:
+                        phase_index, stage, label = STAGE_SHORTCUTS[key]
+                        phase = phases[phase_index]
+                        if phase is wall_phase:
+                            wall_phase.select_route(doll_vote.route or DEFAULT_ROUTE)
+                        phase.reset(stage)
+                        mission_active = True
+                        paused_since = None
+                        status = f'Started {label}'
+                    else:
+                        status = 'Press 1 to take off before using stage shortcuts'
+            elif key in (10, 13, ord('1')) and drone.is_flying and not mission_active:
                 keyboard.recent.clear()
                 ignore_held_movement = bool(movement_keys)
                 if phases[phase_index] in height_phases:
@@ -285,9 +340,13 @@ def main():
                     if phase_complete and monotonic() - now <= FRAME_TIMEOUT:
                         command = STOP
                         if phase_index + 1 < len(phases):
+                            if phase is face_phase:
+                                wall_phase.select_route(doll_vote.route)
                             phase_index += 1
                             phases[phase_index].reset()
                             status = f'Entering Phase {phase_index + 1}'
+                            if phases[phase_index] is wall_phase:
+                                status += f' | Route {wall_phase.follower.route}'
                         else:
                             drone.send_rc_control(*hover)
                             drone.land()
@@ -316,8 +375,11 @@ def main():
             display = (frame if frame is not None else waiting_frame).copy()
             if not quit_requested:
                 hud = [f'Phase {phase_index + 1} | {status}',
-                       '1: takeoff | Enter: start/resume | T/F: Phase 2 | 4: Phase 4 | Space: pause | 2: land | Q: quit',
+                       '1: start | 2: land | 3: Phase 1 | 4: align ArUco | 5: Stage 1 | 6: Stage 2',
+                       'O: Ginger | P: Snorlax | Space: pause | Enter: resume | Q: quit',
                        f'RC LR/FB/UD/YAW {rc_command}']
+                if doll_vote.forced_route is not None:
+                    hud.append(f'Route override {doll_vote.route} ({doll_vote.counter:+d})')
                 timing = f'Vision {vision_ms:.1f} ms | Frame gap {frame_gap_ms:.1f} ms'
                 if mission_active and phases[phase_index] is wall_phase:
                     timing += f' | ArUco {wall_phase.aruco_ms:.1f} ms | Line {wall_phase.line_ms:.1f} ms'
@@ -330,7 +392,11 @@ def main():
             recording.write(display, monotonic(), last=quit_requested)
             if quit_requested or cv2.getWindowProperty(window, cv2.WND_PROP_VISIBLE) < 1:
                 break
-            cv2.imshow(window, display)
+            phase = phases[phase_index]
+            active_stage = getattr(phase, 'step', 'align_landing')
+            if phase is wall_phase and active_stage == 'follow_wall' and wall_phase.follower.stage == 2:
+                active_stage = 'follow_wall_2'
+            cv2.imshow(window, controls.draw(display, phase_index, active_stage))
     except KeyboardInterrupt:
         pass
     finally:
@@ -347,6 +413,7 @@ def main():
             finally:
                 cv2.destroyAllWindows()
                 drone.LOGGER.removeFilter(rc_filter)
+                doll_vote.close()
 
 
 if __name__ == '__main__':
