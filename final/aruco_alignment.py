@@ -49,7 +49,7 @@ class AlignController:
 
     def __init__(self, gains=None, derivative_filter_seconds=0.0):
         if gains is None:
-            gains = ((1.0, 0.0, 0.1), (1.0, 0.0, 0.0),
+            gains = ((0.8, 0.0, 0.1), (0.8, 0.0, 0.0),
                      (ARUCO_ALIGN_YAW_KP, 0.02, 0.1), (1.0, 0.1, 0.1))
         self.axes = [AlignmentPID(*axis_gains, derivative_filter_seconds=derivative_filter_seconds)
                      for axis_gains in gains]
