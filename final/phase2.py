@@ -341,11 +341,9 @@ class Phase2:
             command = self.follower.follow_line(frame, valid_mask=mask, gray=gray, now=now)
             self.aruco_vision.draw_exclusions(frame)
             self.line_ms = (monotonic() - started) * 1000
-            if self.step == 'seek_line':
-                if command != STOP:
-                    self.step = 'follow_wall'
-                else:
-                    return (0, 0, LINE_SEARCH_UP_SPEED, 0), False, 'Climbing to find the wall line'
+            if command == STOP:
+                return (0, 0, LINE_SEARCH_UP_SPEED, 0), False, 'Climbing to find the wall line'
+            self.step = 'follow_wall'
             return command, False, f'Following {self.follower.route} | Stage {self.follower.stage}'
 
         command, aligned, status = align_marker(

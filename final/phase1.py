@@ -15,7 +15,8 @@ from .config import (
     WALL_ENTRY_FACE_HEIGHT_TOLERANCE_CM, WALL_ENTRY_FACE_MEDIAN_FRAMES,
     WALL_ENTRY_FACE_PID_DERIVATIVE_FILTER_SECONDS, WALL_ENTRY_FACE_PID_GAINS,
     WALL_ENTRY_FACE_PID_INTEGRAL_LIMIT, WALL_ENTRY_FACE_SCALE,
-    WALL_ENTRY_MARKER_ID,
+    WALL_ENTRY_MARKER_ID, WALL_ENTRY_RECOVERY_BACK_SPEED, WALL_ENTRY_RECOVERY_DOWN_SPEED,
+    WALL_ENTRY_RECOVERY_SECONDS,
 )
 from .floor_telemetry import FloorTelemetry
 
@@ -45,6 +46,7 @@ class Phase1:
         self.started = None
         self.cross_started = None
         self.cross_barometer_cm = None
+        self.entry_missing_since = None
         self.altitude = FloorTelemetry()
         self.reset_tracking()
 
@@ -137,14 +139,13 @@ class Phase1:
 
         if self.step == 'cross':
             if now - self.cross_started >= BOARD_CROSS_TIMEOUT_SECONDS:
-                return STOP, False, f'Crossing timed out | ID {WALL_ENTRY_MARKER_ID} missing'
+                self.step = 'seek_entry'
+                return self.recover_entry_marker(tof, now)
             vertical = self.vertical_velocity(self.cross_barometer_cm - self.altitude.barometer_cm)
             return (0, BOARD_CROSS_SPEED, vertical, 0), False, (
                 f'Crossing board | Seeking ArUco ID {WALL_ENTRY_MARKER_ID}')
 
-        vertical = min(0, self.vertical_velocity(MIN_FLIGHT_TOF + BOARD_HEIGHT_TOLERANCE_CM - tof))
-        action = 'Descending' if vertical else 'Hovering at clearance limit'
-        return (0, 0, vertical, 0), False, f'{action} | Seeking ArUco ID {WALL_ENTRY_MARKER_ID} | ToF {tof:.0f} cm'
+        return self.recover_entry_marker(tof, now)
 
     def face_pid_speed(self, pid, error, tolerance, now):
         if abs(error) <= tolerance:
@@ -166,6 +167,10 @@ class Phase1:
             self.doll_vote.update(frame, marker, now)
         command, aligned, status = align_marker(
             frame, WALL_ENTRY_MARKER_ID, detection, self.aruco_vision, self.alignment)
+        if detection[0] is None:
+            self.aligned_frames = 0
+            return self.recover_entry_marker(tof, now)
+        self.entry_missing_since = None
         if command[2] < 0 and tof <= MIN_FLIGHT_TOF:
             command = (command[0], command[1], 0, command[3])
             status += ' | Descent held for clearance'
@@ -176,6 +181,16 @@ class Phase1:
                 return command, False, f'{status} | Doll vote {self.doll_vote.counter:+d}'
             status += f' | Route {self.doll_vote.route} ({self.doll_vote.counter:+d})'
         return command, ready, status
+
+    def recover_entry_marker(self, tof, now):
+        if self.entry_missing_since is None:
+            self.entry_missing_since = now
+        if now - self.entry_missing_since >= WALL_ENTRY_RECOVERY_SECONDS:
+            return STOP, False, f'ID {WALL_ENTRY_MARKER_ID} missing after recovery - hover'
+        if tof <= MIN_FLIGHT_TOF + BOARD_HEIGHT_TOLERANCE_CM:
+            return STOP, False, f'ID {WALL_ENTRY_MARKER_ID} missing | Clearance too low for recovery'
+        return (0, -WALL_ENTRY_RECOVERY_BACK_SPEED, -WALL_ENTRY_RECOVERY_DOWN_SPEED, 0), False, (
+            f'ID {WALL_ENTRY_MARKER_ID} missing | Descending and backing up')
 
     @staticmethod
     def vertical_velocity(error):

@@ -61,9 +61,11 @@ class YoloDollDetector:
 
 class DollVote:
     """Run one inference at a time and use the sign of a bounded vote counter."""
-    def __init__(self, detector):
+    def __init__(self, detector, executor=None):
         self.detector = detector
-        self.executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='doll')
+        self.owns_executor = executor is None
+        self.executor = executor if executor is not None else ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix='doll')
         self.pending = None
         self.forced_route = None
         self.reset()
@@ -86,10 +88,11 @@ class DollVote:
         return None
 
     def close(self):
-        self.executor.shutdown(cancel_futures=True)
+        if self.owns_executor:
+            self.executor.shutdown(cancel_futures=True)
 
-    def update(self, frame, marker_corners, now):
-        if self.forced_route is not None:
+    def update(self, frame, marker_corners, now, *, full_frame=False):
+        if self.forced_route is not None or self.detector is None:
             return
         if self.pending is not None and self.pending.done():
             route = self.pending.result()
@@ -98,16 +101,20 @@ class DollVote:
                 self.counter = max(-DOLL_VOTE_LIMIT, min(
                     DOLL_VOTE_LIMIT, self.counter + VOTE_BY_ROUTE.get(route, 0)))
             self.discard_pending = False
-        if self.pending is not None or marker_corners is None or now < self.next_sample:
+        if self.pending is not None or now < self.next_sample:
             return
-        points = np.asarray(marker_corners).reshape(4, 2)
-        left, top = points.min(axis=0)
-        right, bottom = points.max(axis=0)
-        margin = DOLL_HORIZONTAL_MARGIN * max(right - left, bottom - top)
-        x0 = max(0, int(left - margin))
-        x1 = min(frame.shape[1], int(right + margin))
-        y0 = max(0, int(bottom))
-        crop = frame[y0:, x0:x1]
+        crop = frame
+        if not full_frame:
+            if marker_corners is None:
+                return
+            points = np.asarray(marker_corners).reshape(4, 2)
+            left, top = points.min(axis=0)
+            right, bottom = points.max(axis=0)
+            margin = DOLL_HORIZONTAL_MARGIN * max(right - left, bottom - top)
+            x0 = max(0, int(left - margin))
+            x1 = min(frame.shape[1], int(right + margin))
+            y0 = max(0, int(bottom))
+            crop = frame[y0:, x0:x1]
         self.next_sample = now + DOLL_SAMPLE_INTERVAL
         if crop.size:
             self.pending = self.executor.submit(self.detector.detect, crop.copy())

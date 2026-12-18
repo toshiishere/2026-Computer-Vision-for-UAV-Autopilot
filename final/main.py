@@ -31,7 +31,8 @@ from final.config import (
     ARUCO_MARKER_SIZE_CM, CALIBRATION_PATH, DEFAULT_ROUTE, DOLL_WEIGHTS_PATH, DOLL_YOLOV7_PATH,
     FRAME_TIMEOUT, KEY_DISPLAY_SECONDS, LANDING_PASS_DISTANCE_CM, LANDING_PASS_TIMEOUT_SECONDS,
     MANUAL_CONTROL_SPEED, MANUAL_TIMEOUT, RC_HOVER_VERTICAL_OFFSET, RECORD_DIRECTORY,
-    RECORD_FPS, ROUTE_ORIENTATION,
+    RECORD_FPS, ROUTE_ORIENTATION, WALL_EXIT_POST_TURN_BACKOFF_CM, WALL_EXIT_POST_TURN_TIMEOUT_SECONDS,
+    WALL_EXIT_TURN_DEGREES, WALL_EXIT_TURN_TIMEOUT_SECONDS,
 )
 from final.doll_vision import DollVote, YoloDollDetector
 
@@ -61,14 +62,13 @@ def with_hover_trim(command):
     return lr, fb, max(-100, min(100, ud + RC_HOVER_VERTICAL_OFFSET)), yaw
 
 
-def execute_under_board_pass(drone):
-    """Send one blocking move without retrying an unconfirmed distance command."""
+def execute_blocking_command(drone, command, timeout):
+    """Send one blocking flight command without retrying on an uncertain result."""
     try:
         drone.send_rc_control(*STOP)
-        response = drone.send_command_with_return(
-            f'forward {LANDING_PASS_DISTANCE_CM}', timeout=LANDING_PASS_TIMEOUT_SECONDS)
+        response = drone.send_command_with_return(command, timeout=timeout)
     except OSError as error:
-        print(f'Under-board move failed: {error}', file=sys.stderr)
+        print(f'Tello command {command} failed: {error}', file=sys.stderr)
         return False
     return str(response).strip().lower() == 'ok'
 
@@ -176,7 +176,7 @@ def main():
     parser.add_argument('--calibration', type=Path, default=CALIBRATION_PATH)
     parser.add_argument('--marker-size', type=float, default=ARUCO_MARKER_SIZE_CM)
     parser.add_argument('--route', choices=ROUTE_ORIENTATION,
-                        help='Force a Phase 2 route for practice and bypass doll recognition.')
+                        help='Force the Phase 2 route for practice. Phase 4 starts a fresh vote.')
     parser.add_argument('--doll-weights', type=Path, default=DOLL_WEIGHTS_PATH)
     parser.add_argument('--yolov7-dir', type=Path, default=DOLL_YOLOV7_PATH)
     args = parser.parse_args()
@@ -189,22 +189,29 @@ def main():
     aruco_vision = ArucoVision(intrinsic, distortion, args.marker_size)
     face_distance = FaceDistance(intrinsic, distortion)
     try:
-        doll_detector = YoloDollDetector(args.doll_weights, args.yolov7_dir) if args.route is None else None
+        doll_detector = YoloDollDetector(args.doll_weights, args.yolov7_dir)
     except (ImportError, OSError, RuntimeError, ValueError) as error:
-        parser.error(f'Doll recognition could not start: {error}. Use --route for practice.')
+        if args.route is None:
+            parser.error(f'Doll recognition could not start: {error}. Use --route for practice.')
+        print(f'YOLO unavailable: {error}. Use O/P in Phase 4 to select a landing side.', file=sys.stderr)
+        doll_detector = None
     doll_vote = DollVote(doll_detector)
+    landing_vote = DollVote(doll_detector, executor=doll_vote.executor)
     if args.route is not None:
         doll_vote.force_route(args.route)
     face_phase = Phase1(face_distance, aruco_vision, doll_vote)
     wall_phase = Phase2(aruco_vision, args.route or DEFAULT_ROUTE)
     table_phase = Phase3(aruco_vision)
-    landing_phase = Phase4(aruco_vision, wall_phase.follower.route)
+    landing_phase = Phase4(aruco_vision, doll_vote=landing_vote)
     height_phases = (face_phase, table_phase, landing_phase)
     phases = (face_phase, wall_phase, table_phase, landing_phase)
     phase_index = 0
 
     def mission_rc(command):
-        return command if phases[phase_index] is landing_phase else with_hover_trim(command)
+        phase = phases[phase_index]
+        if phase is landing_phase or (phase is table_phase and mission_active and phase.step != 'reach_backoff_height'):
+            return command
+        return with_hover_trim(command)
 
     mission_active = False
     paused_since = None
@@ -248,10 +255,15 @@ def main():
             if not movement_keys:
                 ignore_held_movement = False
             if key in ROUTE_SHORTCUTS:
-                doll_vote.force_route(ROUTE_SHORTCUTS[key])
-                wall_phase.select_route(doll_vote.route)
-                landing_phase.select_route(doll_vote.route)
-                if phases[phase_index] in (wall_phase, landing_phase):
+                route = ROUTE_SHORTCUTS[key]
+                if phases[phase_index] is landing_phase:
+                    landing_vote.force_route(route)
+                    landing_phase.select_route(route)
+                    command = STOP
+                else:
+                    doll_vote.force_route(route)
+                    wall_phase.select_route(route)
+                if phases[phase_index] is wall_phase:
                     command = STOP
             selection = controls.take_selection()
             if selection is not None and not quit_requested:
@@ -270,8 +282,6 @@ def main():
                     drone.send_rc_control(*mission_rc(STOP))
                     if phase is wall_phase:
                         wall_phase.select_route(doll_vote.route or DEFAULT_ROUTE)
-                    elif phase is landing_phase:
-                        landing_phase.select_route(doll_vote.route or wall_phase.follower.route)
                     if stage is None:
                         phase.reset()
                     else:
@@ -349,21 +359,31 @@ def main():
                     else:
                         command, phase_complete, status = phase.update(frame, now)
                     decision_time = monotonic()
-                    if (phase is landing_phase and landing_phase.pass_ready
-                            and decision_time - now <= FRAME_TIMEOUT
-                            and landing_phase.telemetry_fresh(decision_time)):
-                        succeeded = execute_under_board_pass(drone)
-                        landing_phase.finish_pass(succeeded)
-                        status = ('Pass complete | Climbing to landing approach' if succeeded
-                                  else 'Under-board move not confirmed | Hover')
+                    if decision_time - now <= FRAME_TIMEOUT:
+                        if phase is table_phase and table_phase.telemetry_fresh(decision_time):
+                            if table_phase.turn_ready:
+                                succeeded = execute_blocking_command(
+                                    drone, f'cw {WALL_EXIT_TURN_DEGREES}', WALL_EXIT_TURN_TIMEOUT_SECONDS)
+                                table_phase.finish_turn(succeeded)
+                                status = ('Right turn complete' if succeeded else 'Right turn not confirmed | Hover')
+                            elif table_phase.reverse_ready:
+                                succeeded = execute_blocking_command(
+                                    drone, f'back {WALL_EXIT_POST_TURN_BACKOFF_CM}', WALL_EXIT_POST_TURN_TIMEOUT_SECONDS)
+                                table_phase.finish_reverse(succeeded)
+                                status = ('Post-turn reverse complete' if succeeded
+                                          else 'Post-turn reverse not confirmed | Hover')
+                        elif phase is landing_phase and landing_phase.pass_ready and landing_phase.telemetry_fresh(decision_time):
+                            succeeded = execute_blocking_command(
+                                drone, f'forward {LANDING_PASS_DISTANCE_CM}', LANDING_PASS_TIMEOUT_SECONDS)
+                            landing_phase.finish_pass(succeeded)
+                            status = ('Pass complete | Climbing to landing approach' if succeeded
+                                      else 'Under-board move not confirmed | Hover')
                     if phase_complete and decision_time - now <= FRAME_TIMEOUT:
                         command = STOP
                         if phase_index + 1 < len(phases):
                             if phase is face_phase:
                                 wall_phase.select_route(doll_vote.route)
                             phase_index += 1
-                            if phases[phase_index] is landing_phase:
-                                landing_phase.select_route(doll_vote.route or wall_phase.follower.route)
                             phases[phase_index].reset()
                             status = f'Entering Phase {phase_index + 1}'
                             if phases[phase_index] is wall_phase:
@@ -399,7 +419,10 @@ def main():
                        '1: start | 2: land | 3: Phase 1 | 4: align ArUco | 5: Stage 1 | 6: Stage 2',
                        'O: Ginger | P: Snorlax | Space: pause | Enter: resume | Q: quit',
                        f'RC LR/FB/UD/YAW {rc_command}']
-                if doll_vote.forced_route is not None:
+                if phases[phase_index] is landing_phase:
+                    selected = f' | {landing_phase.route}' if landing_phase.route is not None else ''
+                    hud.append(f'Landing doll vote {landing_vote.counter:+d}{selected}')
+                elif doll_vote.forced_route is not None:
                     hud.append(f'Route override {doll_vote.route} ({doll_vote.counter:+d})')
                 timing = f'Vision {vision_ms:.1f} ms | Frame gap {frame_gap_ms:.1f} ms'
                 if mission_active and phases[phase_index] is wall_phase:

@@ -24,6 +24,7 @@ PHASE_STAGES = (
         ('reach_backoff_height', f'Reach {WALL_EXIT_BACKOFF_HEIGHT_CM:g} cm'),
         ('back_off', 'Back away from exit marker'),
         ('turn_right', 'Turn right 90 degrees'),
+        ('reverse_after_turn', 'Reverse 100 cm after turn'),
     )),
     ('Phase 4 - Landing', (
         ('align_under_board', 'Align under-board marker'),
@@ -54,7 +55,7 @@ class PhaseControls:
 
     def draw(self, frame, phase_index, stage):
         height, width = frame.shape[:2]
-        display = np.zeros((max(height, 690), width + 244, 3), dtype=np.uint8)
+        display = np.zeros((max(height, 720), width + 244, 3), dtype=np.uint8)
         display[:height, :width] = frame
         display[:, width:] = (26, 26, 30)
         font = cv2.FONT_HERSHEY_SIMPLEX

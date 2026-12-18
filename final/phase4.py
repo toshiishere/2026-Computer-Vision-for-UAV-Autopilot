@@ -12,10 +12,11 @@ from .floor_telemetry import FloorTelemetry, altitude_velocity
 
 
 class Phase4:
-    def __init__(self, aruco_vision, route=DEFAULT_ROUTE):
+    def __init__(self, aruco_vision, route=DEFAULT_ROUTE, doll_vote=None):
         self.aruco_vision = aruco_vision
         self.alignment = AlignController()
         self.route = route
+        self.doll_vote = doll_vote
         self.reset()
 
     def select_route(self, route):
@@ -27,6 +28,9 @@ class Phase4:
         self.step = stage
         self.altitude = FloorTelemetry()
         self.landing_barometer_cm = None
+        if self.doll_vote is not None:
+            self.route = None
+            self.doll_vote.force_route(None)
         self.reset_tracking()
 
     def reset_tracking(self):
@@ -53,6 +57,8 @@ class Phase4:
         if not self.telemetry_fresh(now):
             self.reset_tracking()
             return STOP, False, 'Waiting for Phase 4 telemetry - hover'
+        if self.doll_vote is not None and self.route is None and self.step != 'pass_failed':
+            self.doll_vote.update(frame, None, now, full_frame=True)
 
         tof = self.altitude.tof
         if self.step == 'align_under_board':
@@ -106,11 +112,20 @@ class Phase4:
         return target
 
     def align_landing(self, frame):
-        side = 'Left' if self.route == 'snorlax' else 'Right'
         height = LANDING_APPROACH_HEIGHT_CM + self.altitude.barometer_cm - self.landing_barometer_cm
         vertical = altitude_velocity(LANDING_APPROACH_HEIGHT_CM, height)
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-        target = self.landing_marker(self.aruco_vision.detect_instances(gray, LANDING_MARKER_ID))
+        detections = self.aruco_vision.detect_instances(gray, LANDING_MARKER_ID)
+        if self.route is None:
+            route = self.doll_vote.route
+            if route is None:
+                status = 'Waiting for landing doll vote' if self.doll_vote.detector is not None else 'YOLO unavailable | O/P selects landing'
+                return (0, 0, vertical, 0), False, status
+            if len(detections) != 2:
+                return (0, 0, vertical, 0), False, f'Waiting for both ID {LANDING_MARKER_ID} markers'
+            self.select_route(route)
+        side = 'Left' if self.route == 'snorlax' else 'Right'
+        target = self.landing_marker(detections)
         if target is None:
             self.reset_tracking()
             return (0, 0, vertical, 0), False, f'Waiting for both ID {LANDING_MARKER_ID} markers | {side} landing'
