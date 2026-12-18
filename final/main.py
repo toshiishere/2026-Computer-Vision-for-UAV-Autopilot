@@ -29,7 +29,7 @@ from final.phase_controls import PhaseControls
 
 from final.config import (
     ARUCO_MARKER_SIZE_CM, CALIBRATION_PATH, DEFAULT_ROUTE, DOLL_WEIGHTS_PATH, DOLL_YOLOV7_PATH,
-    FRAME_TIMEOUT, KEY_DISPLAY_SECONDS,
+    FRAME_TIMEOUT, KEY_DISPLAY_SECONDS, LANDING_PASS_DISTANCE_CM, LANDING_PASS_TIMEOUT_SECONDS,
     MANUAL_CONTROL_SPEED, MANUAL_TIMEOUT, RC_HOVER_VERTICAL_OFFSET, RECORD_DIRECTORY,
     RECORD_FPS, ROUTE_ORIENTATION,
 )
@@ -59,6 +59,18 @@ def manual_velocity(keys):
 def with_hover_trim(command):
     lr, fb, ud, yaw = command
     return lr, fb, max(-100, min(100, ud + RC_HOVER_VERTICAL_OFFSET)), yaw
+
+
+def execute_under_board_pass(drone):
+    """Send one blocking move without retrying an unconfirmed distance command."""
+    try:
+        drone.send_rc_control(*STOP)
+        response = drone.send_command_with_return(
+            f'forward {LANDING_PASS_DISTANCE_CM}', timeout=LANDING_PASS_TIMEOUT_SECONDS)
+    except OSError as error:
+        print(f'Under-board move failed: {error}', file=sys.stderr)
+        return False
+    return str(response).strip().lower() == 'ok'
 
 
 class ManualKeyboard:
@@ -185,15 +197,18 @@ def main():
         doll_vote.force_route(args.route)
     face_phase = Phase1(face_distance, aruco_vision, doll_vote)
     wall_phase = Phase2(aruco_vision, args.route or DEFAULT_ROUTE)
-    table_phase = Phase3(face_distance)
-    landing_phase = Phase4(aruco_vision)
-    height_phases = (face_phase, table_phase)
+    table_phase = Phase3(aruco_vision)
+    landing_phase = Phase4(aruco_vision, wall_phase.follower.route)
+    height_phases = (face_phase, table_phase, landing_phase)
     phases = (face_phase, wall_phase, table_phase, landing_phase)
     phase_index = 0
+
+    def mission_rc(command):
+        return command if phases[phase_index] is landing_phase else with_hover_trim(command)
+
     mission_active = False
     paused_since = None
     command = STOP
-    hover = with_hover_trim(STOP)
     ignore_held_movement = False
     previous_frame = frame = None
     last_frame_time = monotonic()
@@ -235,7 +250,8 @@ def main():
             if key in ROUTE_SHORTCUTS:
                 doll_vote.force_route(ROUTE_SHORTCUTS[key])
                 wall_phase.select_route(doll_vote.route)
-                if phases[phase_index] is wall_phase:
+                landing_phase.select_route(doll_vote.route)
+                if phases[phase_index] in (wall_phase, landing_phase):
                     command = STOP
             selection = controls.take_selection()
             if selection is not None and not quit_requested:
@@ -244,25 +260,24 @@ def main():
                 else:
                     index, stage, label = selection
                     phase = phases[index]
+                    phase_index = index
                     if mission_active:
                         paused_since = now
                     mission_active = False
                     keyboard.recent.clear()
                     ignore_held_movement = bool(movement_keys)
                     command = STOP
-                    drone.send_rc_control(*hover)
-                    if stage == 'over_table' and table_phase.altitude.floor_offset is None:
-                        status = 'Cross table needs a floor reference | Start Phase 3 over bare floor'
+                    drone.send_rc_control(*mission_rc(STOP))
+                    if phase is wall_phase:
+                        wall_phase.select_route(doll_vote.route or DEFAULT_ROUTE)
+                    elif phase is landing_phase:
+                        landing_phase.select_route(doll_vote.route or wall_phase.follower.route)
+                    if stage is None:
+                        phase.reset()
                     else:
-                        if phase is wall_phase:
-                            wall_phase.select_route(doll_vote.route or DEFAULT_ROUTE)
-                        if stage is None or phase is landing_phase:
-                            phase.reset()
-                        else:
-                            phase.reset(stage)
-                        phase_index = index
-                        paused_since = None
-                        status = f'Selected {label} | Enter to start'
+                        phase.reset(stage)
+                    paused_since = None
+                    status = f'Selected {label} | Enter to start'
             elif key in STAGE_SHORTCUTS or key in (ord('2'), ord(' ')) or (key == ord('1') and not drone.is_flying):
                 if mission_active:
                     paused_since = now
@@ -272,7 +287,7 @@ def main():
                 ignore_held_movement = bool(movement_keys)
                 status = 'Paused'
                 if drone.is_flying:
-                    drone.send_rc_control(*hover)
+                    drone.send_rc_control(*mission_rc(STOP))
                 if key == ord('1'):
                     drone.takeoff()
                     phase_index = 0
@@ -304,8 +319,6 @@ def main():
                 elif phases[phase_index] is wall_phase:
                     wall_phase.reset_alignment()
                     wall_phase.follower.descent.reset()
-                elif phases[phase_index] is landing_phase:
-                    landing_phase.reset()
                 mission_active = True
                 paused_since = None
                 status = 'Resumed'
@@ -331,24 +344,32 @@ def main():
                             phase.reset_tracking()
                         elif phase is wall_phase:
                             wall_phase.reset_alignment()
-                        elif phase is landing_phase:
-                            landing_phase.reset()
                     if phase in height_phases:
                         command, phase_complete, status = phase.update(frame, now, drone.get_current_state())
                     else:
                         command, phase_complete, status = phase.update(frame, now)
-                    if phase_complete and monotonic() - now <= FRAME_TIMEOUT:
+                    decision_time = monotonic()
+                    if (phase is landing_phase and landing_phase.pass_ready
+                            and decision_time - now <= FRAME_TIMEOUT
+                            and landing_phase.telemetry_fresh(decision_time)):
+                        succeeded = execute_under_board_pass(drone)
+                        landing_phase.finish_pass(succeeded)
+                        status = ('Pass complete | Climbing to landing approach' if succeeded
+                                  else 'Under-board move not confirmed | Hover')
+                    if phase_complete and decision_time - now <= FRAME_TIMEOUT:
                         command = STOP
                         if phase_index + 1 < len(phases):
                             if phase is face_phase:
                                 wall_phase.select_route(doll_vote.route)
                             phase_index += 1
+                            if phases[phase_index] is landing_phase:
+                                landing_phase.select_route(doll_vote.route or wall_phase.follower.route)
                             phases[phase_index].reset()
                             status = f'Entering Phase {phase_index + 1}'
                             if phases[phase_index] is wall_phase:
                                 status += f' | Route {wall_phase.follower.route}'
                         else:
-                            drone.send_rc_control(*hover)
+                            drone.send_rc_control(*mission_rc(STOP))
                             drone.land()
                             mission_active = False
                             status = 'Mission complete'
@@ -361,8 +382,8 @@ def main():
                 command = STOP
                 if phases[phase_index] is wall_phase:
                     wall_phase.reset_alignment()
-                elif phases[phase_index] is landing_phase:
-                    landing_phase.reset()
+                elif phases[phase_index] in height_phases:
+                    phases[phase_index].reset_tracking()
             rc_command = STOP
             if drone.is_flying and not quit_requested:
                 phase = phases[phase_index]
@@ -370,7 +391,7 @@ def main():
                     command = wall_phase.check_telemetry(drone.get_current_state(), now, command)
                 elif mission_active and phase in height_phases and not phase.telemetry_fresh(now):
                     command = STOP
-                rc_command = with_hover_trim(command)
+                rc_command = mission_rc(command)
                 drone.send_rc_control(*rc_command)
             display = (frame if frame is not None else waiting_frame).copy()
             if not quit_requested:
@@ -404,7 +425,7 @@ def main():
             recording.close()
             if drone.is_flying:
                 try:
-                    drone.send_rc_control(*hover)
+                    drone.send_rc_control(*mission_rc(STOP))
                 finally:
                     drone.land()
         finally:

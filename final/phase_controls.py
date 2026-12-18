@@ -2,6 +2,8 @@
 import cv2
 import numpy as np
 
+from .config import LOW_FLIGHT_HEIGHT_CM, WALL_EXIT_BACKOFF_HEIGHT_CM
+
 
 PHASE_STAGES = (
     ('Phase 1 - Board', (
@@ -19,12 +21,17 @@ PHASE_STAGES = (
         ('align_exit', 'Align exit marker'),
     )),
     ('Phase 3 - Table', (
-        ('before_table', 'Back toward table'),
-        ('over_table', 'Cross table'),
-        ('after_table', 'Back to find face'),
-        ('align_face', 'Align with face'),
+        ('reach_backoff_height', f'Reach {WALL_EXIT_BACKOFF_HEIGHT_CM:g} cm'),
+        ('back_off', 'Back away from exit marker'),
+        ('turn_right', 'Turn right 90 degrees'),
     )),
-    ('Phase 4 - Landing', (('align_landing', 'Align landing marker'),)),
+    ('Phase 4 - Landing', (
+        ('align_under_board', 'Align under-board marker'),
+        ('descend_under_board', f'Descend to {LOW_FLIGHT_HEIGHT_CM:g} cm'),
+        ('pass_under_board', 'Pass under board'),
+        ('climb', 'Climb to 150 cm'),
+        ('align_landing', 'Align landing marker'),
+    )),
 )
 
 

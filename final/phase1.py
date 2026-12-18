@@ -1,14 +1,21 @@
 """Phase 1: center the face, cross the board, and align at the wall entry."""
+from collections import deque
+from statistics import median
+
 import cv2
 
-from .aruco_alignment import AlignController, STOP, align_marker
+from .aruco_alignment import AlignController, AlignmentPID, STOP, align_marker
 from .cas import FaceDistance, face_correction
 from .config import (
-    ARUCO_ALIGN_HOLD_FRAMES, BOARD_CLIMB_TIMEOUT_SECONDS, BOARD_CROSS_SECONDS, BOARD_CROSS_SPEED,
+    ARUCO_ALIGN_HOLD_FRAMES, BOARD_CLIMB_TIMEOUT_SECONDS, BOARD_CROSS_SPEED, BOARD_CROSS_TIMEOUT_SECONDS,
     BOARD_FLIGHT_HEIGHT_CM, BOARD_HEIGHT_KP, BOARD_HEIGHT_TOLERANCE_CM, BOARD_VERTICAL_SPEED_LIMIT,
-    FACE_CENTER_TOLERANCE_CM, FACE_DISTANCE_TOLERANCE_CM,
+    FACE_APPROACH_MAX_SPEED, FACE_CENTER_TOLERANCE_CM, FACE_DISTANCE_TOLERANCE_CM,
     MIN_FLIGHT_TOF, WALL_ENTRY_ALIGN_DERIVATIVE_FILTER_SECONDS, WALL_ENTRY_ALIGN_GAINS,
-    WALL_ENTRY_FACE_DISTANCE_CM, WALL_ENTRY_MARKER_ID,
+    WALL_ENTRY_FACE_DISTANCE_CM, WALL_ENTRY_FACE_HEIGHT_CM, WALL_ENTRY_FACE_HEIGHT_PID_GAINS,
+    WALL_ENTRY_FACE_HEIGHT_TOLERANCE_CM, WALL_ENTRY_FACE_MEDIAN_FRAMES,
+    WALL_ENTRY_FACE_PID_DERIVATIVE_FILTER_SECONDS, WALL_ENTRY_FACE_PID_GAINS,
+    WALL_ENTRY_FACE_PID_INTEGRAL_LIMIT, WALL_ENTRY_FACE_SCALE,
+    WALL_ENTRY_MARKER_ID,
 )
 from .floor_telemetry import FloorTelemetry
 
@@ -19,19 +26,32 @@ class Phase1:
         self.aruco_vision = aruco_vision
         self.doll_vote = doll_vote
         self.alignment = AlignController(WALL_ENTRY_ALIGN_GAINS, WALL_ENTRY_ALIGN_DERIVATIVE_FILTER_SECONDS)
+        self.face_distances = deque(maxlen=WALL_ENTRY_FACE_MEDIAN_FRAMES)
+        self.face_distance_pid = AlignmentPID(
+            *WALL_ENTRY_FACE_PID_GAINS,
+            derivative_filter_seconds=WALL_ENTRY_FACE_PID_DERIVATIVE_FILTER_SECONDS,
+            integral_limit=WALL_ENTRY_FACE_PID_INTEGRAL_LIMIT,
+        )
+        self.face_height_pid = AlignmentPID(
+            *WALL_ENTRY_FACE_HEIGHT_PID_GAINS,
+            derivative_filter_seconds=WALL_ENTRY_FACE_PID_DERIVATIVE_FILTER_SECONDS,
+            integral_limit=WALL_ENTRY_FACE_PID_INTEGRAL_LIMIT,
+        )
+        self.active_face_pids = set()
         self.reset()
 
     def reset(self, stage='align_face'):
         self.step = stage
         self.started = None
-        self.cross_elapsed = 0.0
+        self.cross_started = None
         self.cross_barometer_cm = None
         self.altitude = FloorTelemetry()
         self.reset_tracking()
 
     def reset_tracking(self):
         self.aligned_frames = 0
-        self.cross_last_update = None
+        self.face_distances.clear()
+        self.active_face_pids.clear()
         self.altitude.reset_reference_samples()
         self.alignment.reset()
         if self.doll_vote is not None:
@@ -39,8 +59,11 @@ class Phase1:
 
     def resume(self, now, paused_since):
         self.reset_tracking()
-        if self.started is not None and paused_since is not None:
-            self.started += now - paused_since
+        if paused_since is not None:
+            if self.started is not None:
+                self.started += now - paused_since
+            if self.cross_started is not None:
+                self.cross_started += now - paused_since
 
     def telemetry_fresh(self, now):
         return self.altitude.fresh(now)
@@ -60,15 +83,26 @@ class Phase1:
         if self.step == 'align_face':
             face = self.face_distance.detect(frame)
             if face is None:
+                self.face_distances.clear()
+                self.active_face_pids.clear()
                 return STOP, False, 'Looking for the face'
-            lateral = face_correction(face.right_cm, FACE_CENTER_TOLERANCE_CM)
-            forward = face_correction(face.distance_cm - WALL_ENTRY_FACE_DISTANCE_CM, FACE_DISTANCE_TOLERANCE_CM)
-            vertical = face_correction(-face.down_cm, FACE_CENTER_TOLERANCE_CM)
+            self.face_distances.append(face.distance_cm)
+            if len(self.face_distances) < WALL_ENTRY_FACE_MEDIAN_FRAMES:
+                return STOP, False, f'Measuring face | {len(self.face_distances)}/{WALL_ENTRY_FACE_MEDIAN_FRAMES} frames'
+            distance = median(self.face_distances) * WALL_ENTRY_FACE_SCALE
+            distance_error = distance - WALL_ENTRY_FACE_DISTANCE_CM
+            height_error = WALL_ENTRY_FACE_HEIGHT_CM - tof
+            lateral = face_correction(face.right_cm * WALL_ENTRY_FACE_SCALE, FACE_CENTER_TOLERANCE_CM)
+            forward = self.face_pid_speed(self.face_distance_pid, distance_error, FACE_DISTANCE_TOLERANCE_CM, now)
+            vertical = self.face_pid_speed(self.face_height_pid, height_error, WALL_ENTRY_FACE_HEIGHT_TOLERANCE_CM, now)
             if vertical < 0 and tof <= MIN_FLIGHT_TOF:
-                return STOP, False, 'Insufficient clearance to center face - hover'
-            if lateral or forward or vertical:
+                self.active_face_pids.discard(self.face_height_pid)
+                vertical = 0
+            if (lateral or abs(distance_error) > FACE_DISTANCE_TOLERANCE_CM
+                    or abs(height_error) > WALL_ENTRY_FACE_HEIGHT_TOLERANCE_CM):
                 return (lateral, forward, vertical, 0), False, (
-                    f'Aligning face | {face.distance_cm:.0f}/{WALL_ENTRY_FACE_DISTANCE_CM:g} cm')
+                    f'Aligning face | {distance:.0f}/{WALL_ENTRY_FACE_DISTANCE_CM:g} cm'
+                    f' | ToF {tof:.0f}/{WALL_ENTRY_FACE_HEIGHT_CM:g} cm')
             self.step = 'climb'
             self.started = now
 
@@ -88,16 +122,8 @@ class Phase1:
                 if tof < BOARD_FLIGHT_HEIGHT_CM - BOARD_HEIGHT_TOLERANCE_CM:
                     return STOP, False, f'Position at crossing height | ToF {tof:.0f}/{BOARD_FLIGHT_HEIGHT_CM:g} cm'
                 self.cross_barometer_cm = self.altitude.barometer_cm
-            if self.cross_last_update is not None:
-                self.cross_elapsed += now - self.cross_last_update
-            self.cross_last_update = now
-            if self.cross_elapsed < BOARD_CROSS_SECONDS:
-                # Hold the altitude reached at the start without reacting to the surface below.
-                vertical = self.vertical_velocity(self.cross_barometer_cm - self.altitude.barometer_cm)
-                return (0, BOARD_CROSS_SPEED, vertical, 0), False, (
-                    f'Crossing board | {self.cross_elapsed:.1f}/{BOARD_CROSS_SECONDS:g} s')
-            self.step = 'seek_entry'
-            return STOP, False, f'Crossing complete | Seeking ArUco ID {WALL_ENTRY_MARKER_ID}'
+            if self.cross_started is None:
+                self.cross_started = now
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         detection = self.aruco_vision.detect(gray, WALL_ENTRY_MARKER_ID, now)
@@ -109,9 +135,26 @@ class Phase1:
             self.alignment.reset()
             return STOP, False, f'ArUco ID {WALL_ENTRY_MARKER_ID} acquired | Braking'
 
+        if self.step == 'cross':
+            if now - self.cross_started >= BOARD_CROSS_TIMEOUT_SECONDS:
+                return STOP, False, f'Crossing timed out | ID {WALL_ENTRY_MARKER_ID} missing'
+            vertical = self.vertical_velocity(self.cross_barometer_cm - self.altitude.barometer_cm)
+            return (0, BOARD_CROSS_SPEED, vertical, 0), False, (
+                f'Crossing board | Seeking ArUco ID {WALL_ENTRY_MARKER_ID}')
+
         vertical = min(0, self.vertical_velocity(MIN_FLIGHT_TOF + BOARD_HEIGHT_TOLERANCE_CM - tof))
         action = 'Descending' if vertical else 'Hovering at clearance limit'
         return (0, 0, vertical, 0), False, f'{action} | Seeking ArUco ID {WALL_ENTRY_MARKER_ID} | ToF {tof:.0f} cm'
+
+    def face_pid_speed(self, pid, error, tolerance, now):
+        if abs(error) <= tolerance:
+            self.active_face_pids.discard(pid)
+            return 0
+        if pid not in self.active_face_pids:
+            pid.initialize(now, error)
+            self.active_face_pids.add(pid)
+        speed = pid.update(error, now)
+        return round(max(-FACE_APPROACH_MAX_SPEED, min(FACE_APPROACH_MAX_SPEED, speed)))
 
     def align_entry(self, frame, detection, tof, now):
         if self.doll_vote is not None:

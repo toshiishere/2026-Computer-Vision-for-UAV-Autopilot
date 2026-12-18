@@ -2,7 +2,18 @@
 from math import isfinite
 from statistics import median
 
-from .config import FLOOR_REFERENCE_PACKETS, TOF_MAX_GAP, TOF_MAX_VALID, TOF_MIN_VALID
+from .config import (
+    FLOOR_REFERENCE_PACKETS, LOW_FLIGHT_HEIGHT_KP, LOW_FLIGHT_HEIGHT_TOLERANCE_CM,
+    LOW_FLIGHT_VERTICAL_SPEED_LIMIT, TOF_MAX_GAP, TOF_MAX_VALID, TOF_MIN_VALID,
+)
+
+
+def altitude_velocity(target, height):
+    error = target - height
+    if abs(error) <= LOW_FLIGHT_HEIGHT_TOLERANCE_CM:
+        return 0
+    speed = round(error * LOW_FLIGHT_HEIGHT_KP)
+    return max(-LOW_FLIGHT_VERTICAL_SPEED_LIMIT, min(LOW_FLIGHT_VERTICAL_SPEED_LIMIT, speed))
 
 
 class FloorTelemetry:

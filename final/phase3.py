@@ -1,117 +1,105 @@
-"""Phase 3: reverse across the table and line up with the face."""
-from .aruco_alignment import STOP
-from .cas import FaceDistance, face_correction
+"""Phase 3: back away from the wall exit marker and turn right."""
+from math import isfinite
+
+import cv2
+
+from .aruco_alignment import AlignController, STOP, align_marker, marker_plane
 from .config import (
-    FACE_CENTER_TOLERANCE_CM, FACE_DISTANCE_TOLERANCE_CM, FACE_HOLD_FRAMES,
-    MIN_FLIGHT_TOF, TABLE_CONFIRM_PACKETS, TABLE_FACE_DISTANCE_CM, TABLE_FLIGHT_HEIGHT_CM,
-    TABLE_FLOOR_TOLERANCE_CM, TABLE_HEIGHT_KP, TABLE_HEIGHT_TOLERANCE_CM,
-    TABLE_PHASE_TIMEOUT_SECONDS, TABLE_REVERSE_SPEED, TABLE_TOF_DROP_CM,
-    TABLE_VERTICAL_SPEED_LIMIT,
+    MIN_FLIGHT_TOF, WALL_EXIT_BACKOFF_DISTANCE_CM, WALL_EXIT_BACKOFF_HEIGHT_CM,
+    WALL_EXIT_BACKOFF_SPEED, WALL_EXIT_BACKOFF_TIMEOUT_SECONDS, WALL_EXIT_MARKER_ID,
+    WALL_EXIT_TURN_DEGREES, WALL_EXIT_TURN_SPEED_LIMIT, WALL_EXIT_TURN_TIMEOUT_SECONDS,
+    WALL_EXIT_TURN_TOLERANCE_DEG,
 )
-from .floor_telemetry import FloorTelemetry
+from .floor_telemetry import FloorTelemetry, altitude_velocity
 
 
 class Phase3:
-    def __init__(self, face_distance: FaceDistance):
-        self.face_distance = face_distance
+    def __init__(self, aruco_vision):
+        self.aruco_vision = aruco_vision
+        self.alignment = AlignController()
         self.reset()
 
-    def reset(self, stage='before_table'):
-        floor_offset = self.altitude.floor_offset if stage == 'over_table' else None
-        self.started = None
-        self.altitude = FloorTelemetry()
-        self.altitude.floor_offset = floor_offset
+    def reset(self, stage='reach_backoff_height'):
         self.step = stage
+        self.started = None
+        self.turn_started = None
+        self.turn_target = None
+        self.altitude = FloorTelemetry()
         self.reset_tracking()
 
     def reset_tracking(self):
-        self.edge_packets = 0
-        self.face_hold_frames = 0
         self.altitude.reset_reference_samples()
+        self.alignment.reset()
 
     def resume(self, now, paused_since):
         self.reset_tracking()
-        if self.started is not None and paused_since is not None:
-            self.started += now - paused_since
+        if paused_since is not None:
+            if self.started is not None:
+                self.started += now - paused_since
+            if self.turn_started is not None:
+                self.turn_started += now - paused_since
 
     def telemetry_fresh(self, now):
         return self.altitude.fresh(now)
 
-    def read_telemetry(self, packet, now):
-        if not self.telemetry_fresh(now):
-            self.reset_tracking()
-        # ID 4 is aligned over bare floor, where the barometer is anchored.
-        had_reference = self.altitude.floor_offset is not None
-        if not self.altitude.update(packet, now) or not had_reference:
-            return
-
-        drop = self.altitude.height - self.altitude.tof
-        if self.step == 'before_table':
-            self.confirm_edge(drop >= TABLE_TOF_DROP_CM, 'over_table')
-        elif self.step == 'over_table':
-            self.confirm_edge(abs(drop) <= TABLE_FLOOR_TOLERANCE_CM, 'after_table')
-
-    def confirm_edge(self, matched, next_step):
-        self.edge_packets = self.edge_packets + 1 if matched else 0
-        if self.edge_packets >= TABLE_CONFIRM_PACKETS:
-            self.step = next_step
-            self.edge_packets = 0
-
     def update(self, frame, now, packet):
-        if self.started is None:
-            self.started = now
-        if now - self.started >= TABLE_PHASE_TIMEOUT_SECONDS:
-            return STOP, False, 'Phase 3 timed out - hover'
-        self.read_telemetry(packet, now)
         if not self.telemetry_fresh(now):
             self.reset_tracking()
+        self.altitude.update(packet, now)
+        if not self.telemetry_fresh(now):
             return STOP, False, 'Waiting for Phase 3 telemetry - hover'
         if self.altitude.floor_offset is None:
             return STOP, False, 'Measuring floor height - hover'
 
-        barometric_height = self.altitude.height
         tof = self.altitude.tof
-        sees_floor = abs(barometric_height - tof) <= TABLE_FLOOR_TOLERANCE_CM
-        # The short return over the table measures clearance above the tabletop.
-        height = tof if sees_floor and self.step != 'over_table' else barometric_height
-        status = f'Height {height:.0f}/{TABLE_FLIGHT_HEIGHT_CM:g} cm | ToF {tof:.0f} cm'
-        if self.step in ('after_table', 'align_face') and sees_floor:
-            face = self.face_distance.detect(frame)
-            if face is not None:
-                self.step = 'align_face'
-                return self.align_face(face, height)
-        if self.step == 'align_face':
-            self.face_hold_frames = 0
-            return STOP, False, f'Waiting for face and clear floor | {status}'
-
-        vertical = self.vertical_velocity(TABLE_FLIGHT_HEIGHT_CM - height)
-        reverse = -TABLE_REVERSE_SPEED if tof > MIN_FLIGHT_TOF else 0
+        height = self.altitude.height if self.altitude.height - tof > MIN_FLIGHT_TOF else tof
+        status = f'Height {height:.0f}/{WALL_EXIT_BACKOFF_HEIGHT_CM:g} cm | ToF {tof:.0f} cm'
+        vertical = altitude_velocity(WALL_EXIT_BACKOFF_HEIGHT_CM, height)
         if tof <= MIN_FLIGHT_TOF:
-            vertical = max(0, vertical)
-        labels = {'before_table': 'Backing toward table', 'over_table': 'Crossing table',
-                  'after_table': 'Backing to find face'}
-        return (0, reverse, vertical, 0), False, f'{labels[self.step]} | {status}'
+            return (0, 0, max(0, vertical), 0), False, f'Clearance below reverse path too low | {status}'
+        if self.step == 'turn_right':
+            return self.turn_right(now, vertical)
+        if self.step == 'reach_backoff_height' and vertical:
+            return (0, 0, vertical, 0), False, f'Reaching backoff height | {status}'
 
-    def align_face(self, face, height):
-        minimum_height = MIN_FLIGHT_TOF + TABLE_HEIGHT_TOLERANCE_CM
-        target_height = max(minimum_height, min(TABLE_FLIGHT_HEIGHT_CM, height - face.down_cm))
-        vertical = self.vertical_velocity(target_height - height)
-        if vertical < 0 and self.altitude.tof <= minimum_height:
-            self.face_hold_frames = 0
-            return STOP, False, 'Insufficient clearance to descend - hover'
-        command = (
-            face_correction(face.right_cm, FACE_CENTER_TOLERANCE_CM),
-            face_correction(face.distance_cm - TABLE_FACE_DISTANCE_CM, FACE_DISTANCE_TOLERANCE_CM),
-            vertical,
-            0,
-        )
-        self.face_hold_frames = self.face_hold_frames + 1 if command == STOP else 0
-        return (command, self.face_hold_frames >= FACE_HOLD_FRAMES,
-                f'Face {face.distance_cm:.0f}/{TABLE_FACE_DISTANCE_CM:g} cm | Height {height:.0f} cm')
+        self.step = 'back_off'
+        if self.started is None:
+            self.started = now
+        if now - self.started >= WALL_EXIT_BACKOFF_TIMEOUT_SECONDS:
+            return STOP, False, 'Phase 3 backoff timed out - hover'
 
-    @staticmethod
-    def vertical_velocity(error):
-        if abs(error) <= TABLE_HEIGHT_TOLERANCE_CM:
-            return 0
-        speed = error * TABLE_HEIGHT_KP
-        return round(max(-TABLE_VERTICAL_SPEED_LIMIT, min(TABLE_VERTICAL_SPEED_LIMIT, speed)))
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        detection = self.aruco_vision.detect(gray, WALL_EXIT_MARKER_ID, now)
+        plane = marker_plane(detection[0])
+        command, _, marker_status = align_marker(
+            frame, WALL_EXIT_MARKER_ID, detection, self.aruco_vision, self.alignment,
+            target_distance=None, target_y=None)
+        if plane is None:
+            return (0, 0, vertical, 0), False, f'{marker_status} | {status}'
+        _, distance = plane
+        if distance > WALL_EXIT_BACKOFF_DISTANCE_CM:
+            self.step = 'turn_right'
+            return STOP, False, f'Exit marker range {distance:.0f} cm | Braking before right turn'
+        reverse = -min(WALL_EXIT_BACKOFF_SPEED, max(8, round((WALL_EXIT_BACKOFF_DISTANCE_CM - distance) * 0.5)))
+        return (command[0], 0 if vertical else reverse, vertical, command[3]), False, (
+            f'Backoff ID {WALL_EXIT_MARKER_ID} | {distance:.0f}/{WALL_EXIT_BACKOFF_DISTANCE_CM:g} cm | {status}')
+
+    def turn_right(self, now, vertical):
+        if self.turn_started is None:
+            self.turn_started = now
+        if now - self.turn_started >= WALL_EXIT_TURN_TIMEOUT_SECONDS:
+            return STOP, False, 'Right turn timed out - hover'
+        try:
+            yaw = float(self.altitude.packet['yaw'])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            yaw = float('nan')
+        if not isfinite(yaw):
+            return (0, 0, vertical, 0), False, 'Waiting for yaw telemetry'
+        if self.turn_target is None:
+            self.turn_target = yaw + WALL_EXIT_TURN_DEGREES
+        error = (self.turn_target - yaw + 180) % 360 - 180
+        if abs(error) <= WALL_EXIT_TURN_TOLERANCE_DEG and not vertical:
+            return STOP, True, 'Right turn complete | Entering Phase 4'
+        speed = 0 if abs(error) <= WALL_EXIT_TURN_TOLERANCE_DEG else round(
+            max(-WALL_EXIT_TURN_SPEED_LIMIT, min(WALL_EXIT_TURN_SPEED_LIMIT, error * 0.65)))
+        return (0, 0, vertical, speed), False, f'Turning right | Yaw error {error:+.0f} deg'

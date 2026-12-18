@@ -18,20 +18,23 @@ STOP = (0, 0, 0, 0)
 class AlignmentPID:
     """Nonblocking PID with one shared monotonic timestamp per control frame."""
 
-    def __init__(self, kP, kI, kD, derivative_filter_seconds=0.0):
+    def __init__(self, kP, kI, kD, derivative_filter_seconds=0.0, integral_limit=None):
         self.kP, self.kI, self.kD = kP, kI, kD
         self.derivative_filter_seconds = derivative_filter_seconds
+        self.integral_limit = integral_limit
         self.initialize()
 
-    def initialize(self, now=None):
+    def initialize(self, now=None, error=0.0):
         self.previous_time = monotonic() if now is None else now
-        self.previous_error = 0.0
+        self.previous_error = error
         self.integral = 0.0
         self.derivative = 0.0
 
     def update(self, error, now):
         dt = max(0.0, now - self.previous_time)
         self.integral += error * dt
+        if self.integral_limit is not None:
+            self.integral = max(-self.integral_limit, min(self.integral_limit, self.integral))
         derivative = (error - self.previous_error) / dt if dt > 0 else 0.0
         if self.derivative_filter_seconds and dt > 0:
             weight = dt / (dt + self.derivative_filter_seconds)
@@ -70,9 +73,9 @@ class AlignController:
         x, y, z = map(float, position)
         nx, ny, nz = map(float, normal)
         length = sqrt(nx*nx + ny*ny + nz*nz)
-        if (not all(isfinite(v) for v in (x, y, z, nx, ny, nz, length,
-                                          target_distance))
-                or z <= 0 or length <= 0 or target_distance <= 0
+        if (not all(isfinite(v) for v in (x, y, z, nx, ny, nz, length))
+                or z <= 0 or length <= 0
+                or (target_distance is not None and (not isfinite(target_distance) or target_distance <= 0))
                 or (target_y is not None and not isfinite(target_y))):
             self.reset()
             return STOP, False
@@ -86,9 +89,12 @@ class AlignController:
             return STOP, False
         # n dot t is perpendicular distance. Account for fixed camera height
         # when solving for target X/Z, including markers tilted vertically.
-        scale = (target_distance - ny*y) / horizontal_squared
         heading = degrees(atan2(nx, nz))
-        errors = (x - scale*nx, z - scale*nz, heading)
+        if target_distance is None:
+            errors = (x, 0.0, heading)
+        else:
+            scale = (target_distance - ny*y) / horizontal_squared
+            errors = (x - scale*nx, z - scale*nz, heading)
         if target_y is not None:
             errors += (target_y - y,)
 
@@ -150,6 +156,24 @@ class ArucoVision:
             return cv2.aruco.detectMarkers(gray, self.dictionary, parameters=self.parameters)[:2]
         return self.detector.detectMarkers(gray)[:2]
 
+    def _pose(self, gray, corners):
+        points = corners.reshape(4, 1, 2).copy()
+        cv2.cornerSubPix(gray, points, (5, 5), (-1, -1),
+                         (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 15, 0.01))
+        points = points.reshape(1, 4, 2)
+        rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
+            [points], self.size, self.intrinsic, self.distortion)
+        return (rvecs[0].reshape(3), tvecs[0].reshape(3)), points
+
+    def detect_instances(self, gray, marker_id):
+        """Return every visible copy of the requested ID, ordered left to right."""
+        corners, ids = self._detect(gray)
+        if ids is None:
+            return []
+        detections = [self._pose(gray, points.astype(np.float32))
+                      for points, found_id in zip(corners, ids.flat) if found_id == marker_id]
+        return sorted(detections, key=lambda detection: float(detection[1][..., 0].mean()))
+
     def detect(self, gray, target_id, now):
         h, w = gray.shape
         scale = min(1.0, ARUCO_DETECTION_MAX_WIDTH / w)
@@ -172,13 +196,7 @@ class ArucoVision:
 
         pose = None
         if target_id in markers:
-            points = markers[target_id].reshape(4, 1, 2).copy()
-            cv2.cornerSubPix(gray, points, (5, 5), (-1, -1),
-                             (cv2.TERM_CRITERIA_EPS | cv2.TERM_CRITERIA_MAX_ITER, 15, 0.01))
-            markers[target_id] = points.reshape(1, 4, 2)
-            rvecs, tvecs, _ = cv2.aruco.estimatePoseSingleMarkers(
-                [markers[target_id]], self.size, self.intrinsic, self.distortion)
-            pose = rvecs[0].reshape(3), tvecs[0].reshape(3)
+            pose, markers[target_id] = self._pose(gray, markers[target_id])
 
         # Cached detections are used only for masking, never for flight alignment.
         self.recent = {marker_id: entry for marker_id, entry in self.recent.items()
@@ -215,27 +233,39 @@ class ArucoVision:
             cv2.rectangle(frame, start, end, (255, 0, 255), 2)
 
 
-def align_marker(frame, marker_id, detection, vision, controller,
-                 target_distance=ARUCO_ALIGN_DISTANCE_CM):
-    """Draw the current detection and calculate alignment for its target pose."""
-    pose, corners, ids = detection
-    if ids is not None:
-        cv2.aruco.drawDetectedMarkers(frame, corners, ids)
+def marker_plane(pose):
+    """Get the normal and perpendicular range of a valid camera-space marker pose."""
     if pose is None:
-        controller.reset()
-        return STOP, False, f'Marker {marker_id} missing - hover'
+        return None
     rotation_vector, position = pose
     if not (np.all(np.isfinite(position)) and np.all(np.isfinite(rotation_vector))) or position[2] <= 0:
-        controller.reset()
-        return STOP, False, 'Invalid marker pose - hover'
+        return None
     rotation, _ = cv2.Rodrigues(rotation_vector)
     normal = rotation[:, 2]
     if normal[2] < 0:
         normal = -normal
+    return normal, float(np.dot(position, normal))
+
+
+def align_marker(frame, marker_id, detection, vision, controller,
+                 target_distance=ARUCO_ALIGN_DISTANCE_CM, target_y=0):
+    """Draw the current detection and calculate alignment for its target pose."""
+    pose, corners, ids = detection
+    if ids is not None:
+        cv2.aruco.drawDetectedMarkers(frame, corners, ids)
+    plane = marker_plane(pose)
+    if plane is None:
+        controller.reset()
+        status = f'Marker {marker_id} missing - hover' if pose is None else 'Invalid marker pose - hover'
+        return STOP, False, status
+    normal, distance = plane
+    rotation_vector, position = pose
     cv2.drawFrameAxes(frame, vision.intrinsic, vision.distortion,
                       rotation_vector, position, vision.size / 2)
-    command, aligned = controller.velocity(position, normal, target_distance=target_distance, target_y=0)
+    command, aligned = controller.velocity(position, normal, target_distance=target_distance, target_y=target_y)
     heading = degrees(atan2(normal[0], normal[2]))
-    distance = float(np.dot(position, normal))
-    return command, aligned, (f'Align ID {marker_id} | Plane {distance:.1f}/{target_distance:g} cm'
-                              f' | Yaw {heading:.1f} deg | Height error {-position[1]:.1f} cm')
+    target = '' if target_distance is None else f'/{target_distance:g}'
+    status = f'Align ID {marker_id} | Plane {distance:.1f}{target} cm | Yaw {heading:.1f} deg'
+    if target_y is not None:
+        status += f' | Height error {target_y - position[1]:.1f} cm'
+    return command, aligned, status
