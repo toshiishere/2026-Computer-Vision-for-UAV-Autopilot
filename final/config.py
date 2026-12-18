@@ -64,7 +64,6 @@ BOARD_HEIGHT_KP = 1.0
 WALL_ENTRY_ALIGN_GAINS = ((0.60, 0.0, 0.04), (0.55, 0.0, 0.04),
                           (0.35, 0.0, 0.035), (0.60, 0.0, 0.05))
 WALL_ENTRY_ALIGN_DERIVATIVE_FILTER_SECONDS = 0.12
-WALL_ENTRY_RECOVERY_SECONDS = 0.75
 WALL_ENTRY_RECOVERY_BACK_SPEED = 10
 WALL_ENTRY_RECOVERY_DOWN_SPEED = 10
 DOLL_WEIGHTS_PATH = Path(__file__).resolve().with_name('best.pt')
@@ -77,28 +76,15 @@ DOLL_SAMPLE_INTERVAL = 0.12
 
 # Phase 2: wall line following and exit alignment
 WALL_EXIT_MARKER_ID = 2
-HORIZONTAL_OVERLAY_SIZE = 31
 GAUSSIAN_BLUR_SIZE = 5
 BLACK_THRESHOLD = 75
 MIN_LINE_WIDTH = 11  # Tune using the original camera resolution.
-DEBUG_PREPROCESSING = False
-RADIUS = 120
-DETECTION_RANGE = 270
-CLUSTER_GAP = 25 # Maximum gap within a group (degrees)
-MIN_CLUSTER_POINTS = 3
 MOVE_SPEED = 15
+HORIZONTAL_LINE_TOLERANCE_DEG = 12
+VERTICAL_LINE_TOLERANCE_DEG = 14
+DIAGONAL_LINE_TOLERANCE_DEG = 28
+DIAGONAL_AXIS_MARGIN_DEG = 15
 DEFAULT_ROUTE = "ginger"  # Used for direct Phase 2 practice without a route.
-ROUTE_ORIENTATION = {"snorlax": 135.0, "ginger": 45.0}
-ANGLE_TOLERANCE = 10.0
-HORIZONTAL_TOLERANCE = 15.0  # Local line tangent within 15 degrees of horizontal.
-INITIAL_ANGLE = 270.0  # Up in image coordinates; restored whenever following restarts.
-REVERSE_BLOCK_SECONDS = 3.0
-REVERSE_TOLERANCE = 30.0  # Reject candidates near the opposite of recent headings.
-DESCENT_SECONDS = 5.0
-TOF_MIN_TOTAL_DROP = 5.0  # cm over the descent interval
-TOF_DROP_STEP = 1.0       # cm; tolerate quantization and sensor noise
-TOF_RISE_TOLERANCE = 2.0  # cm
-TOF_MAX_PLATEAU = 1.5     # s without a new lower reading
 TOF_MAX_GAP = 0.8         # s between fresh telemetry packets
 TOF_MIN_VALID = 1.0      # cm
 TOF_MAX_VALID = 300.0    # cm; tune to sensor/room
@@ -108,7 +94,7 @@ LINE_SEARCH_UP_SPEED = 10
 
 # Shared vertical control for wall exit and landing approach.
 LOW_FLIGHT_HEIGHT_TOLERANCE_CM = 10.0
-LOW_FLIGHT_VERTICAL_SPEED_LIMIT = 20
+LOW_FLIGHT_VERTICAL_SPEED_LIMIT = 30
 LOW_FLIGHT_HEIGHT_KP = 1.0
 
 # Phase 3: back away from the Phase 2 exit marker, then turn right.
@@ -130,3 +116,6 @@ LANDING_PASS_TIMEOUT_SECONDS = 30
 LANDING_APPROACH_HEIGHT_CM = 150.0
 LANDING_MARKER_ID = 4
 LANDING_ALIGNMENT_DISTANCE_CM = 50.0
+LANDING_TARGET_LOST_FRAMES = 3
+LANDING_SCAN_YAW_LIMIT_DEG = 20
+LANDING_SCAN_YAW_SPEED = 15

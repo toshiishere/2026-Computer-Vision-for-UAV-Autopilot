@@ -16,8 +16,7 @@ PHASE_STAGES = (
     ('Phase 2 - Wall', (
         ('align_entry', 'Align entry marker'),
         ('seek_line', 'Find wall line'),
-        ('follow_wall', 'Follow line - Stage 1'),
-        ('follow_wall_2', 'Follow line - Stage 2'),
+        ('follow_wall', 'Follow line'),
         ('align_exit', 'Align exit marker'),
     )),
     ('Phase 3 - Table', (

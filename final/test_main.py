@@ -1,4 +1,4 @@
-"""Preview the Tello camera on the ground. Press Q or Esc to quit."""
+"""Preview and record the Tello camera on the ground. Press Q or Esc to quit."""
 import argparse
 from math import isfinite
 from pathlib import Path
@@ -12,7 +12,9 @@ if __package__ in (None, ''):
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from final.aruco_alignment import ArucoVision, load_calibration
-from final.config import ARUCO_MARKER_SIZE_CM, CALIBRATION_PATH
+from final.config import ARUCO_MARKER_SIZE_CM, CALIBRATION_PATH, DOLL_WEIGHTS_PATH, DOLL_YOLOV7_PATH
+from final.doll_vision import YoloDollDetector, draw_detections
+from final.recording import RunRecording
 
 
 def draw_marker_distance(frame, vision, marker_id):
@@ -36,7 +38,16 @@ def main():
                         help='Show the perpendicular distance to this ArUco marker (0–249).')
     parser.add_argument('--calibration', type=Path, default=CALIBRATION_PATH)
     parser.add_argument('--marker-size', type=float, default=ARUCO_MARKER_SIZE_CM)
+    parser.add_argument('--yolo', action='store_true', help='Show YOLO detections from final/best.pt.')
+    parser.add_argument('--yolov7-dir', type=Path, default=DOLL_YOLOV7_PATH)
     args = parser.parse_args()
+
+    detector = None
+    if args.yolo:
+        try:
+            detector = YoloDollDetector(DOLL_WEIGHTS_PATH, args.yolov7_dir)
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            parser.error(f'YOLO could not start: {error}')
 
     vision = None
     if args.marker_id is not None:
@@ -48,8 +59,10 @@ def main():
     from djitellopy import Tello
 
     drone = Tello()
-    window = 'Tello camera test'
+    window = 'Tello YOLO test - best.pt' if detector is not None else 'Tello camera test'
+    recording = RunRecording('yolo_test' if detector is not None else 'camera_test')
     streaming = False
+    last_display = None
     try:
         drone.connect()
         drone.streamon()
@@ -67,17 +80,28 @@ def main():
                 continue
             previous = source
             frame = cv2.cvtColor(source, cv2.COLOR_RGB2BGR)
+            if detector is not None:
+                draw_detections(frame, detector.detect(frame))
             if vision is not None:
                 draw_marker_distance(frame, vision, args.marker_id)
             cv2.imshow(window, frame)
+            recording.write(frame, monotonic())
+            last_display = frame
     except KeyboardInterrupt:
         pass
     finally:
         try:
-            if streaming:
-                drone.streamoff()
+            try:
+                if last_display is not None:
+                    recording.write(last_display, monotonic(), last=True)
+            finally:
+                recording.close()
         finally:
-            cv2.destroyAllWindows()
+            try:
+                if streaming:
+                    drone.streamoff()
+            finally:
+                cv2.destroyAllWindows()
 
 
 if __name__ == '__main__':

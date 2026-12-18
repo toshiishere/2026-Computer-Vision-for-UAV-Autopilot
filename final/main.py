@@ -8,7 +8,6 @@ import ctypes
 import logging
 import sys
 from ctypes import wintypes
-from datetime import datetime
 from math import isfinite
 from pathlib import Path
 from time import monotonic
@@ -30,11 +29,13 @@ from final.phase_controls import PhaseControls
 from final.config import (
     ARUCO_MARKER_SIZE_CM, CALIBRATION_PATH, DEFAULT_ROUTE, DOLL_WEIGHTS_PATH, DOLL_YOLOV7_PATH,
     FRAME_TIMEOUT, KEY_DISPLAY_SECONDS, LANDING_PASS_DISTANCE_CM, LANDING_PASS_TIMEOUT_SECONDS,
-    MANUAL_CONTROL_SPEED, MANUAL_TIMEOUT, RC_HOVER_VERTICAL_OFFSET, RECORD_DIRECTORY,
-    RECORD_FPS, ROUTE_ORIENTATION, WALL_EXIT_POST_TURN_BACKOFF_CM, WALL_EXIT_POST_TURN_TIMEOUT_SECONDS,
+    MANUAL_CONTROL_SPEED, MANUAL_TIMEOUT, RC_HOVER_VERTICAL_OFFSET,
+    WALL_EXIT_POST_TURN_BACKOFF_CM, WALL_EXIT_POST_TURN_TIMEOUT_SECONDS,
     WALL_EXIT_TURN_DEGREES, WALL_EXIT_TURN_TIMEOUT_SECONDS,
 )
 from final.doll_vision import DollVote, YoloDollDetector
+from final.recording import RunRecording
+from final.tree_route import TREE_ROUTES
 
 MANUAL_DIRECTIONS = {
     ord('w'): (0, 1, 0, 0), ord('s'): (0, -1, 0, 0),
@@ -45,8 +46,7 @@ MANUAL_DIRECTIONS = {
 STAGE_SHORTCUTS = {
     ord('3'): (0, 'align_face', 'Phase 1'),
     ord('4'): (1, 'align_entry', 'Phase 2 | Align entry marker'),
-    ord('5'): (1, 'follow_wall', 'Phase 2 | Follow line - Stage 1'),
-    ord('6'): (1, 'follow_wall_2', 'Phase 2 | Follow line - Stage 2'),
+    ord('5'): (1, 'follow_wall', 'Phase 2 | Follow line'),
 }
 ROUTE_SHORTCUTS = {ord('o'): 'ginger', ord('p'): 'snorlax'}
 
@@ -106,57 +106,6 @@ class RCLogFilter(logging.Filter):
                     record.getMessage().startswith("Send command (no response expected): 'rc "))
 
 
-class RunRecording:
-    def __init__(self):
-        timestamp = datetime.now().strftime('%Y-%m-%d_%H-%M-%S_%f')
-        self.path = RECORD_DIRECTORY / f'final_{timestamp}.mp4'
-        self.writer = None
-        self.failed = False
-
-    def write(self, frame, now, last=False):
-        if self.failed:
-            return
-        if self.writer is None:
-            self.size = (frame.shape[1], frame.shape[0])
-            try:
-                self.path.parent.mkdir(parents=True, exist_ok=True)
-                self.writer = cv2.VideoWriter(str(self.path), cv2.VideoWriter_fourcc(*'mp4v'),
-                                              RECORD_FPS, self.size)
-                if not self.writer.isOpened():
-                    raise OSError('MP4 encoder could not be opened')
-            except (OSError, cv2.error) as error:
-                self.close()
-                self.failed = True
-                print(f'Recording unavailable: {error}', file=sys.stderr)
-                return
-            self.started = now
-            self.frames_written = 0
-            self.previous = None
-            print(f'Recording: {self.path}')
-
-        if (frame.shape[1], frame.shape[0]) != self.size:
-            frame = cv2.resize(frame, self.size)
-        # Fill elapsed recording time with the last view when the UI stalls.
-        frame_index = int((now - self.started) * RECORD_FPS)
-        try:
-            while self.frames_written < frame_index:
-                self.writer.write(self.previous)
-                self.frames_written += 1
-            if last or self.frames_written == frame_index:
-                self.writer.write(frame)
-                self.frames_written += 1
-        except cv2.error as error:
-            self.close()
-            self.failed = True
-            print(f'Recording stopped: {error}', file=sys.stderr)
-        self.previous = frame
-
-    def close(self):
-        if self.writer is not None:
-            self.writer.release()
-            self.writer = None
-
-
 def draw_key_overlay(frame, movement_keys, last_key_label):
     labels = sorted(chr(key).upper() for key in movement_keys)
     if last_key_label and last_key_label not in labels:
@@ -175,7 +124,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--calibration', type=Path, default=CALIBRATION_PATH)
     parser.add_argument('--marker-size', type=float, default=ARUCO_MARKER_SIZE_CM)
-    parser.add_argument('--route', choices=ROUTE_ORIENTATION,
+    parser.add_argument('--route', choices=TREE_ROUTES,
                         help='Force the Phase 2 route for practice. Phase 4 starts a fresh vote.')
     parser.add_argument('--doll-weights', type=Path, default=DOLL_WEIGHTS_PATH)
     parser.add_argument('--yolov7-dir', type=Path, default=DOLL_YOLOV7_PATH)
@@ -210,6 +159,8 @@ def main():
     def mission_rc(command):
         phase = phases[phase_index]
         if phase is landing_phase or (phase is table_phase and mission_active and phase.step != 'reach_backoff_height'):
+            return command
+        if mission_active and phase is face_phase and phase.recovering_entry and command != STOP:
             return command
         return with_hover_trim(command)
 
@@ -328,7 +279,6 @@ def main():
                     phases[phase_index].resume(now, paused_since)
                 elif phases[phase_index] is wall_phase:
                     wall_phase.reset_alignment()
-                    wall_phase.follower.descent.reset()
                 mission_active = True
                 paused_since = None
                 status = 'Resumed'
@@ -415,8 +365,14 @@ def main():
                 drone.send_rc_control(*rc_command)
             display = (frame if frame is not None else waiting_frame).copy()
             if not quit_requested:
+                if mission_active and phases[phase_index] is face_phase:
+                    doll_vote.draw(display, now)
+                elif mission_active and phases[phase_index] is landing_phase:
+                    landing_vote.draw(display, now)
+                if mission_active and phases[phase_index] is wall_phase and wall_phase.step == 'follow_wall':
+                    wall_phase.follower.draw_motion(display, rc_command)
                 hud = [f'Phase {phase_index + 1} | {status}',
-                       '1: start | 2: land | 3: Phase 1 | 4: align ArUco | 5: Stage 1 | 6: Stage 2',
+                       '1: start | 2: land | 3: Phase 1 | 4: align ArUco | 5: follow line',
                        'O: Ginger | P: Snorlax | Space: pause | Enter: resume | Q: quit',
                        f'RC LR/FB/UD/YAW {rc_command}']
                 if phases[phase_index] is landing_phase:
@@ -438,8 +394,6 @@ def main():
                 break
             phase = phases[phase_index]
             active_stage = getattr(phase, 'step', 'align_landing')
-            if phase is wall_phase and active_stage == 'follow_wall' and wall_phase.follower.stage == 2:
-                active_stage = 'follow_wall_2'
             cv2.imshow(window, controls.draw(display, phase_index, active_stage))
     except KeyboardInterrupt:
         pass
