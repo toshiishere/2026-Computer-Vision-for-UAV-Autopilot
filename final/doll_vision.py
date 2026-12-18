@@ -7,8 +7,8 @@ import cv2
 import numpy as np
 
 from .config import (
-    DOLL_CONFIDENCE, DOLL_HORIZONTAL_MARGIN, DOLL_IMAGE_SIZE, DOLL_SAMPLE_INTERVAL,
-    DOLL_VOTE_LIMIT, FRAME_TIMEOUT,
+    DOLL_HORIZONTAL_MARGIN, DOLL_IMAGE_SIZE, DOLL_SAMPLE_INTERVAL, DOLL_VOTE_LIMIT,
+    FRAME_TIMEOUT, YOLO_CONFIDENCE_THRESHOLD,
 )
 
 ROUTE_BY_LABEL = {'snorlax': 'snorlax', 'gingerbread_man': 'ginger'}
@@ -77,7 +77,7 @@ class YoloDollDetector:
             tensor = self.torch.from_numpy(rgb).to(self.device).float().div_(255).unsqueeze(0)
             prediction = self.model(tensor)[0]
             boxes = self.non_max_suppression(
-                prediction, DOLL_CONFIDENCE, classes=self.classes)[0]
+                prediction, conf_thres=YOLO_CONFIDENCE_THRESHOLD, classes=self.classes)[0]
             if not len(boxes):
                 return []
             self.scale_coords(image.shape[:2], boxes[:, :4], crop.shape[:2], (ratio, padding))
