@@ -6,7 +6,7 @@ import cv2
 
 from .aruco_alignment import AlignController, STOP, align_marker
 from .config import (
-    ARUCO_ALIGN_HOLD_FRAMES, LINE_SEARCH_UP_SPEED, MIN_FLIGHT_TOF, TOF_MAX_GAP,
+    ARUCO_ALIGN_HOLD_FRAMES, MIN_FLIGHT_TOF, TOF_MAX_GAP,
     TOF_MAX_VALID, WALL_ENTRY_MARKER_ID, WALL_EXIT_MARKER_ID,
 )
 from .tree_route import ChristmasFollower, JUNCTION_SIGNATURES
@@ -57,7 +57,8 @@ class Phase2:
                 name = JUNCTION_SIGNATURES[junction_id][0]
                 seen = f' | Seen {junction_id} {name}'
             if not self.follower.has_line:
-                return (0, 0, LINE_SEARCH_UP_SPEED, 0), False, f'Climbing to find line | Next {leg.end}{seen}'
+                recovery = self.follower.recovery_status
+                return command, False, f'{recovery} | Next {leg.end}{seen}'
             self.step = 'follow_wall'
             return command, False, f'{self.follower.route} | Next {leg.end}{seen}'
 

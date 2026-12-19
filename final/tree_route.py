@@ -9,7 +9,7 @@ import numpy as np
 from .aruco_alignment import STOP
 from .config import (
     BLACK_THRESHOLD, DIAGONAL_AXIS_MARGIN_DEG, DIAGONAL_LINE_TOLERANCE_DEG, FRAME_TIMEOUT,
-    GAUSSIAN_BLUR_SIZE, HORIZONTAL_LINE_TOLERANCE_DEG, MIN_LINE_WIDTH,
+    GAUSSIAN_BLUR_SIZE, HORIZONTAL_LINE_TOLERANCE_DEG, LINE_RECOVERY_SPEED, LINE_RECOVERY_TIMEOUT_SECONDS, MIN_LINE_WIDTH,
     MOVE_SPEED, VERTICAL_LINE_TOLERANCE_DEG,
 )
 
@@ -66,6 +66,20 @@ JUNCTION_SIGNATURES = {
     'J8': ('Left base', (0, 180, 309)),
 }
 JUNCTION_IDS_BY_NAME = {name: junction_id for junction_id, (name, _) in JUNCTION_SIGNATURES.items()}
+# Neighbors in the same order as the outward headings above.
+JUNCTION_NEIGHBORS = {
+    'J0': ('ID 1', 'J1'),
+    'J1': ('J0', 'J5', 'J2'),
+    'J2': ('J3', 'J1'),
+    'J3': ('J2', 'J4'),
+    'J4': ('J3', 'J5', 'J6'),
+    'J5': ('J1', 'J8', 'J4'),
+    'J6': ('J7', 'J4'),
+    'J7': ('J8', 'J6'),
+    'J8': ('J5', 'ID 2', 'J7'),
+}
+VISIBLE_JUNCTION_COLOR = (255, 255, 0)
+OFFSCREEN_JUNCTION_COLOR = (0, 165, 255)
 
 
 def heading_vector(angle):
@@ -181,6 +195,90 @@ def tape_segments(lines):
     return segments
 
 
+def merged_centerlines(segments):
+    """Combine overlapping or adjacent Hough fragments of each skeleton line."""
+    merged = []
+    for segment in sorted(segments, key=lambda item: item.length, reverse=True):
+        index = 0
+        while index < len(merged):
+            line = merged[index]
+            if (abs(cross(line.direction, segment.direction)) > 0.14
+                    or max(abs(cross(line.direction, p - line.start))
+                           for p in (segment.start, segment.end)) > MIN_LINE_WIDTH):
+                index += 1
+                continue
+            lo, hi = sorted((p - line.start) @ line.direction for p in (segment.start, segment.end))
+            if hi < -24 or lo > line.length + 24:
+                index += 1
+                continue
+            start = min(0, lo)
+            segment = Segment(line.start + start * line.direction, line.direction,
+                              max(line.length, hi) - start)
+            merged.pop(index)
+            index = 0
+        merged.append(segment)
+    return merged
+
+
+def draw_endpoint(frame, point, label, color):
+    h, w = frame.shape[:2]
+    x, y = np.rint(point).astype(int)
+    cv2.circle(frame, (x, y), 5, color, -1, cv2.LINE_AA)
+    if label:
+        (width, _), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.6, 2)
+        origin = max(2, min(x + 7, w - width - 3)), max(19, min(y - 7, h - 4))
+        cv2.putText(frame, label, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 4, cv2.LINE_AA)
+        cv2.putText(frame, label, origin, cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2, cv2.LINE_AA)
+
+
+def draw_tape(frame, lines, junctions, active, heading, source_id, target_id):
+    h, w = frame.shape[:2]
+    forward = heading_vector(heading)
+    for line in merged_centerlines(lines):
+        start, end = line.start, line.end
+        reverse = Segment(end, -line.direction, line.length)
+        border_start, border_end = window_edge(reverse, w, h), window_edge(line, w, h)
+        on_route = (active is not None and abs(cross(active.direction, line.direction)) <= 0.14
+                    and abs(cross(active.direction, start - active.start)) <= MIN_LINE_WIDTH)
+        stops = []
+        for junction_id, point in junctions.items():
+            offset = point - start
+            along = offset @ line.direction
+            if (-18 <= along <= line.length + 18
+                    and abs(cross(line.direction, offset)) <= MIN_LINE_WIDTH):
+                stops.append((along, point, junction_id))
+        stops.sort(key=lambda item: item[0])
+        visible = stops.copy()
+        for along, point, outward in ((0, border_start, -line.direction),
+                                      (line.length, border_end, line.direction)):
+            endpoint = start if along == 0 else end
+            if any(abs(along - stop) <= 18 for stop, _, _ in visible):
+                continue
+            offscreen = np.linalg.norm(endpoint - point) <= MIN_LINE_WIDTH + 5
+            label = None
+            if offscreen:
+                if visible:
+                    _, _, junction_id = min(visible, key=lambda stop: abs(along - stop[0]))
+                    angle = degrees(atan2(outward[1], outward[0]))
+                    headings = JUNCTION_SIGNATURES[junction_id][1]
+                    branch = min(range(len(headings)), key=lambda i: angle_distance(angle, headings[i]))
+                    if matches_heading(angle, headings[branch]):
+                        label = JUNCTION_NEIGHBORS[junction_id][branch]
+                elif on_route:
+                    label = target_id if outward @ forward > 0 else source_id
+                draw_endpoint(frame, point, label, OFFSCREEN_JUNCTION_COLOR)
+            else:
+                point = endpoint
+            stops.append((along, point, None))
+        stops.sort(key=lambda item: item[0])
+        color = (0, 230, 120) if on_route else (200, 200, 200)
+        for (_, first, _), (_, second, _) in zip(stops, stops[1:]):
+            cv2.line(frame, tuple(np.rint(first).astype(int)), tuple(np.rint(second).astype(int)),
+                     color, 2, cv2.LINE_AA)
+    for junction_id, point in junctions.items():
+        draw_endpoint(frame, point, junction_id, VISIBLE_JUNCTION_COLOR)
+
+
 def recognize_junctions(tape, segments, center):
     """Classify junctions across the frame independently of the current route."""
     matches = []
@@ -228,15 +326,43 @@ class ChristmasFollower:
         self.last_frame = None
         self.has_line = False
         self.recognized_junctions = []
+        self.travel_direction = None
+        self.recovery_started = None
+        self.recovery_status = ''
         self.clear_junction()
 
     def clear_junction(self):
         self.junction = None
         self.junction_frames = 0
 
+    def recover_line(self, source, source_id, center, now):
+        if source is not None:
+            delta = source - center
+            distance = np.linalg.norm(delta)
+            self.recovery_started = None
+            if distance > JUNCTION_CONFIRM_RADIUS_PX:
+                self.recovery_status = f'Returning to {source_id}'
+                return self.move_in_image(delta / distance, LINE_RECOVERY_SPEED)
+            self.recovery_status = f'At {source_id} | Looking for next line'
+            return STOP
+        if self.recovery_started is None:
+            self.recovery_started = now
+        if (source_id != 'ID 1' and self.travel_direction is not None
+                and now - self.recovery_started < LINE_RECOVERY_TIMEOUT_SECONDS):
+            self.recovery_status = f'Retracing toward {source_id}'
+            return self.move_in_image(-self.travel_direction, LINE_RECOVERY_SPEED)
+        self.recovery_status = 'Holding to find line'
+        return STOP
+
+    @staticmethod
+    def move_in_image(direction, speed):
+        lr, down = np.rint(direction * speed).astype(int)
+        return int(lr), 0, -2 * int(down), 0
+
     def follow_line(self, frame, valid_mask, gray, now):
         if self.last_frame is not None and now - self.last_frame > FRAME_TIMEOUT:
             self.clear_junction()
+            self.travel_direction = None
         self.last_frame = now
         gray = cv2.GaussianBlur(gray, (GAUSSIAN_BLUR_SIZE,) * 2, 0)
         _, tape = cv2.threshold(gray, BLACK_THRESHOLD, 255, cv2.THRESH_BINARY_INV)
@@ -253,10 +379,10 @@ class ChristmasFollower:
         self.recognized_junctions = recognize_junctions(tape, segments, center)
         junctions = dict(self.recognized_junctions)
         leg = self.plan.legs[self.leg_index]
-        vertex = junctions.get(JUNCTION_IDS_BY_NAME.get(leg.end))
-        source = None
-        if self.leg_index:
-            source = junctions.get(JUNCTION_IDS_BY_NAME[self.plan.legs[self.leg_index - 1].end])
+        target_id = JUNCTION_IDS_BY_NAME.get(leg.end, 'ID 2')
+        source_id = 'ID 1' if self.leg_index == 0 else JUNCTION_IDS_BY_NAME[self.plan.legs[self.leg_index - 1].end]
+        vertex = junctions.get(target_id)
+        source = junctions.get(source_id)
         direction = heading_vector(leg.heading)
         candidates = list(segments_for_heading(segments, leg.heading))
         anchor = vertex if vertex is not None else source
@@ -274,7 +400,9 @@ class ChristmasFollower:
         command = STOP
         if target is None:
             self.clear_junction()
+            command = self.recover_line(source, source_id, center, now)
         else:
+            self.recovery_started = None
             delta = target - center
             distance = np.linalg.norm(delta)
             following = None
@@ -290,29 +418,19 @@ class ChristmasFollower:
                 self.junction_frames += 1
                 if self.junction_frames >= JUNCTION_CONFIRM_FRAMES:
                     self.leg_index += 1
+                    self.travel_direction = None
                     self.clear_junction()
                 # Brake at the corner until the new heading is selected.
             else:
                 self.clear_junction()
                 speed = min(MOVE_SPEED, max(5, distance * 0.3))
-                lr, ud = np.rint(delta * speed / distance).astype(int)
-                command = (int(lr), 0, -2 * int(ud), 0)
+                self.travel_direction = delta / distance
+                command = self.move_in_image(self.travel_direction, speed)
 
-        frame[edges > 0] = (0, 80, 255)
-        frame[centerline > 0] = (0, 200, 0)
-        if line is not None:
-            for segment in candidates:
-                if (abs(cross(line.direction, segment.direction)) < 0.14
-                        and abs(cross(line.direction, segment.start - line.start)) <= MIN_LINE_WIDTH):
-                    cv2.line(frame, tuple(np.rint(segment.start).astype(int)),
-                             tuple(np.rint(segment.end).astype(int)), (255, 210, 0), 3)
-        if vertex is not None:
-            cv2.circle(frame, tuple(np.rint(vertex).astype(int)), 10, (255, 210, 0), 2)
-        for junction_id, position in self.recognized_junctions:
-            point = tuple(np.rint(position).astype(int))
-            cv2.circle(frame, point, 5, (255, 255, 0), -1)
-            cv2.putText(frame, junction_id, (point[0] + 8, point[1] - 8),
-                        cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 0), 2, cv2.LINE_AA)
+        overlay = cv2.HoughLinesP(centerline, 1, np.pi / 180, 14, minLineLength=22, maxLineGap=12)
+        overlay_lines = tape_segments(overlay.reshape(-1, 4)) if overlay is not None else ()
+        cv2.circle(frame, tuple(center), JUNCTION_CONFIRM_RADIUS_PX, (255, 180, 70), 1, cv2.LINE_AA)
+        draw_tape(frame, overlay_lines, junctions, line, leg.heading, source_id, target_id)
         return command
 
     @staticmethod

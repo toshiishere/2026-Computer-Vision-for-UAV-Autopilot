@@ -90,7 +90,8 @@ TOF_MIN_VALID = 1.0      # cm
 TOF_MAX_VALID = 300.0    # cm; tune to sensor/room
 FLOOR_REFERENCE_PACKETS = 3
 MIN_FLIGHT_TOF = 30.0    # cm; inhibit downward RC near the floor
-LINE_SEARCH_UP_SPEED = 10
+LINE_RECOVERY_SPEED = 10
+LINE_RECOVERY_TIMEOUT_SECONDS = 1.5
 
 # Shared vertical control for wall exit and landing approach.
 LOW_FLIGHT_HEIGHT_TOLERANCE_CM = 10.0
