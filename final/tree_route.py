@@ -9,8 +9,9 @@ import numpy as np
 from .aruco_alignment import STOP
 from .config import (
     BLACK_THRESHOLD, DIAGONAL_AXIS_MARGIN_DEG, DIAGONAL_LINE_TOLERANCE_DEG, FRAME_TIMEOUT,
-    GAUSSIAN_BLUR_SIZE, HORIZONTAL_LINE_TOLERANCE_DEG, LINE_RECOVERY_SPEED, LINE_RECOVERY_TIMEOUT_SECONDS, MIN_LINE_WIDTH,
-    MOVE_SPEED, VERTICAL_LINE_TOLERANCE_DEG,
+    GAUSSIAN_BLUR_SIZE, HORIZONTAL_LINE_TOLERANCE_DEG, JUNCTION_APPROACH_KP,
+    JUNCTION_REFERENCE_TAPE_WIDTH_PX, LINE_RECOVERY_SPEED, LINE_RECOVERY_TIMEOUT_SECONDS,
+    MIN_LINE_WIDTH, MOVE_SPEED, VERTICAL_LINE_TOLERANCE_DEG,
 )
 
 
@@ -51,7 +52,8 @@ JUNCTION_CONFIRM_FRAMES = 3
 LINE_TRACK_RADIUS_PX = 150
 RAY_ANGLES = np.arange(0, 360, 3)
 RAY_VECTORS = np.column_stack((np.cos(np.deg2rad(RAY_ANGLES)), np.sin(np.deg2rad(RAY_ANGLES))))
-RAY_OFFSETS = np.arange(18, 40, 7)[:, None, None] * RAY_VECTORS
+RAY_OFFSETS_PER_TAPE_WIDTH = np.array((1.6, 2.4, 3.2, 4.0))[:, None, None] * RAY_VECTORS
+SHORT_RAY_OFFSETS = np.arange(18, 40, 7)[:, None, None] * RAY_VECTORS
 
 # Headings of all branches pointing out from each junction in the PDF.
 JUNCTION_SIGNATURES = {
@@ -120,7 +122,7 @@ class Segment:
         return self.start + along * self.direction
 
 
-def segment_intersection(first, second):
+def segment_intersection(first, second, margin=24):
     """Intersect finite Hough segments with a small margin for broken edges."""
     divisor = cross(first.direction, second.direction)
     if abs(divisor) < 0.3:
@@ -128,7 +130,7 @@ def segment_intersection(first, second):
     delta = second.start - first.start
     a = cross(delta, second.direction) / divisor
     b = cross(delta, first.direction) / divisor
-    if -24 <= a <= first.length + 24 and -24 <= b <= second.length + 24:
+    if -margin <= a <= first.length + margin and -margin <= b <= second.length + margin:
         return first.start + a * first.direction
     return None
 
@@ -156,23 +158,24 @@ def window_edge(segment, width, height):
     return end + max(0.0, min(distances)) * segment.direction
 
 
-def junction_signature(tape, point):
+def junction_signature(tape, point, ray_offsets):
     """Match the number and directions of visible arms without using the route."""
-    samples = np.rint(point + RAY_OFFSETS).astype(int)
+    samples = np.rint(point + ray_offsets).astype(int)
     x, y = samples[..., 0], samples[..., 1]
     height, width = tape.shape
     if x.min() < 0 or x.max() >= width or y.min() < 0 or y.max() >= height:
         return None
     support = (tape[y, x] > 0).all(axis=0)
     starts = np.flatnonzero(support & ~np.roll(support, 1))
-    if len(starts) not in (2, 3):
-        return None
     arms = []
     for start in starts:
         end = start
         while support[end % len(support)]:
             end += 1
-        arms.append((start + (end - start - 1) / 2) * 3 % 360)
+        if end - start >= 2:
+            arms.append((start + (end - start - 1) / 2) * 3 % 360)
+    if len(arms) not in (2, 3):
+        return None
 
     matches = []
     for junction_id, (_, expected) in JUNCTION_SIGNATURES.items():
@@ -279,25 +282,54 @@ def draw_tape(frame, lines, junctions, active, heading, source_id, target_id):
         draw_endpoint(frame, point, junction_id, VISIBLE_JUNCTION_COLOR)
 
 
-def recognize_junctions(tape, segments, center):
+def recognize_junctions(tape, segments, center, tape_width=JUNCTION_REFERENCE_TAPE_WIDTH_PX):
     """Classify junctions across the frame independently of the current route."""
+    ray_offsets = RAY_OFFSETS_PER_TAPE_WIDTH * tape_width
+    # A valid branch must follow the tape interior. Grazing an edge can create an extra arm.
+    erosion_radius = max(1, round(0.16 * tape_width))
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * erosion_radius + 1,) * 2)
+    tape_interior = cv2.erode(tape, kernel)
+    height, width = tape.shape
+    step = max(3, round(tape_width / 3))
+    shifts = np.array([(dx, dy) for dx in range(-2, 3) for dy in range(-2, 3)]) * step
     matches = []
+    short_matches = []
     visited = set()
+    checked = set()
     for first, second in combinations(segments, 2):
-        point = segment_intersection(first, second)
+        point = segment_intersection(first, second, margin=max(24, 2 * tape_width))
         if point is None:
             continue
-        cell = tuple(np.rint(point / 4).astype(int))
+        cell = tuple(np.rint(point / step).astype(int))
         if cell in visited:
             continue
         visited.add(cell)
-        result = junction_signature(tape, point)
-        if result is not None:
-            error, junction_id = result
-            matches.append((error, junction_id, point))
+        # Close masks such as the entry marker can hide the far part of an arm.
+        # Keep the short profile as a fallback for the original intersection.
+        short_result = junction_signature(tape, point, SHORT_RAY_OFFSETS)
+        if short_result is not None:
+            error, junction_id = short_result
+            short_matches.append((error, junction_id, point))
+        for x, y in np.rint(point).astype(int) + shifts:
+            cell = (x // 3, y // 3)
+            if not (0 <= x < width and 0 <= y < height and tape[y, x]) or cell in checked:
+                continue
+            checked.add(cell)
+            # Use a shorter profile at an image edge when the farthest samples are clipped.
+            room = min(x, width - 1 - x, y, height - 1 - y)
+            radius_in_tape_widths = min(4, room / tape_width)
+            if radius_in_tape_widths < 2.6:
+                continue
+            candidate = np.array((x, y))
+            result = junction_signature(tape_interior, candidate, ray_offsets * (radius_in_tape_widths / 4))
+            if result is not None:
+                error, junction_id = result
+                matches.append((error, junction_id, candidate))
     recognized = {}
-    for _, junction_id, point in sorted(matches, key=lambda match: match[0]):
-        if junction_id not in recognized and all(np.linalg.norm(point - other) > 20 for other in recognized.values()):
+    ranked = sorted(matches, key=lambda match: match[0]) + sorted(short_matches, key=lambda match: match[0])
+    for _, junction_id, point in ranked:
+        if (junction_id not in recognized
+                and all(np.linalg.norm(point - other) > 2 * tape_width for other in recognized.values())):
             recognized[junction_id] = point
     return sorted(recognized.items(), key=lambda item: np.linalg.norm(item[1] - center))
 
@@ -376,7 +408,13 @@ class ChristmasFollower:
         h, w = gray.shape
         center = np.array((w // 2, h // 2))
         segments = tape_segments(lines)
-        self.recognized_junctions = recognize_junctions(tape, segments, center)
+        tape_width = JUNCTION_REFERENCE_TAPE_WIDTH_PX
+        if len(segments) >= 2:
+            thickness = 2 * cv2.distanceTransform(tape, cv2.DIST_L2, cv2.DIST_MASK_3)[centerline > 0]
+            if thickness.size:
+                tape_width = float(np.clip(np.median(thickness), MIN_LINE_WIDTH,
+                                           1.5 * JUNCTION_REFERENCE_TAPE_WIDTH_PX))
+        self.recognized_junctions = recognize_junctions(tape, segments, center, tape_width)
         junctions = dict(self.recognized_junctions)
         leg = self.plan.legs[self.leg_index]
         target_id = JUNCTION_IDS_BY_NAME.get(leg.end, 'ID 2')
@@ -423,7 +461,10 @@ class ChristmasFollower:
                 # Brake at the corner until the new heading is selected.
             else:
                 self.clear_junction()
-                speed = min(MOVE_SPEED, max(5, distance * 0.3))
+                speed = MOVE_SPEED
+                if vertex is not None:
+                    remaining = distance - JUNCTION_CONFIRM_RADIUS_PX
+                    speed = min(MOVE_SPEED, max(1, JUNCTION_APPROACH_KP * remaining))
                 self.travel_direction = delta / distance
                 command = self.move_in_image(self.travel_direction, speed)
 

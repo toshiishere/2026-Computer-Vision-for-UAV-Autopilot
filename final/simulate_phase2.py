@@ -11,21 +11,30 @@ from .aruco_alignment import STOP
 from .tree_route import ChristmasFollower, JUNCTION_CONFIRM_RADIUS_PX, TREE_ROUTES
 
 
-COURSE_IMAGE = Path(__file__).with_name('phase2_course.png')
-CAMERA_WIDTH, CAMERA_HEIGHT = 360, 320
-ZOOM_LEVELS = (0.95, 1.0, 1.15, 1.25, 1.5, 1.75, 2)
-ENTRY = (912, 465)
-EXIT = (208, 422)
+COURSE_IMAGE = Path(__file__).with_name('handdrawntree.png')
+# Coordinates of the header, illustrations, and marker labels on the PDF raster.
+COURSE_EXCLUSIONS = {
+    'phase2_course.png': (
+        (0, 0, 1079, 119), (330, 171, 397, 242), (676, 169, 742, 241),
+        (185, 400, 229, 444), (800, 471, 1024, 607),
+    ),
+}
+CAMERA_WIDTH, CAMERA_HEIGHT = 960, 720
+ZOOM_LEVELS = (0.95, 1.0, 1.15, 1.25, 1.5, 1.75, 2, 3, 4)
+# ENTRY = (912, 465)
+# EXIT = (208, 422)
+ENTRY = (1571, 440)
+EXIT = (90, 337)
 EXIT_RADIUS = 58
 STEP_SECONDS = 0.08
 PIXELS_PER_SECOND_PER_RC = np.array((4.0, -2.0))
-VELOCITY_RESPONSE_SECONDS = 0.18
+VELOCITY_RESPONSE_SECONDS = 2.0
 STOP_SPEED_PX_PER_SECOND = 1.0
 WINDOW = 'Phase 2 simulator'
 
 
 class Phase2Simulator:
-    def __init__(self, course, route):
+    def __init__(self, course, route, *, exclusions=()):
         self.course = course
         self.zoom_index = ZOOM_LEVELS.index(1.0)
         self.pad_x = round(CAMERA_WIDTH / (2 * ZOOM_LEVELS[0]))
@@ -34,10 +43,7 @@ class Phase2Simulator:
         self.padded = cv2.copyMakeBorder(course, pad_y, pad_y, pad_x, pad_x,
                                          cv2.BORDER_CONSTANT, value=(255, 255, 255))
         mask = np.full(course.shape[:2], 255, dtype=np.uint8)
-        # These rectangles contain the PDF header, illustrations and printed marker labels.
-        for left, top, right, bottom in ((0, 0, 1079, 119), (330, 171, 397, 242),
-                                          (676, 169, 742, 241), (185, 400, 229, 444),
-                                          (800, 471, 1024, 607)):
+        for left, top, right, bottom in exclusions:
             cv2.rectangle(mask, (left, top), (right, bottom), 0, -1)
         self.padded_mask = cv2.copyMakeBorder(mask, pad_y, pad_y, pad_x, pad_x,
                                               cv2.BORDER_CONSTANT, value=0)
@@ -130,10 +136,10 @@ class Phase2Simulator:
                       (x + half_width, y + half_height), (210, 97, 0), 4, cv2.LINE_AA)
         cv2.circle(overview, (x, y), 8, (210, 97, 0), -1, cv2.LINE_AA)
 
-        camera = cv2.resize(self.camera, (495, 440), interpolation=cv2.INTER_NEAREST)
+        camera = cv2.resize(self.camera, (512, 384), interpolation=cv2.INTER_AREA)
         overview = cv2.resize(overview, (594, 334), interpolation=cv2.INTER_AREA)
         canvas = np.full((564, 1152, 3), (26, 27, 31), dtype=np.uint8)
-        canvas[47:487, 16:511] = camera
+        canvas[47:431, 16:528] = camera
         canvas[47:381, 542:1136] = overview
         leg = self.follower.plan.legs[self.follower.leg_index]
         status = 'Reached exit' if self.finished else f'Next: {leg.end}'
@@ -164,7 +170,7 @@ def main():
     course = cv2.imread(str(COURSE_IMAGE))
     if course is None:
         parser.error(f'Course image missing: {COURSE_IMAGE}')
-    sim = Phase2Simulator(course, args.route)
+    sim = Phase2Simulator(course, args.route, exclusions=COURSE_EXCLUSIONS.get(COURSE_IMAGE.name, ()))
     paused = True
     next_tick = monotonic()
     try:
