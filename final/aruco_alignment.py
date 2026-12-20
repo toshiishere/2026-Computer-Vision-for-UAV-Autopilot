@@ -11,6 +11,7 @@ from .config import (
     ARUCO_ALIGN_VERTICAL_DEADBAND, ARUCO_ALIGN_YAW_DEADBAND, ARUCO_ALIGN_YAW_KP,
     ARUCO_DETECTION_MAX_WIDTH, ARUCO_FULL_SCAN_INTERVAL, ARUCO_MARKER_SIZE_CM,
     ARUCO_MASK_BOTTOM_PADDING, ARUCO_MASK_HOLD, ARUCO_MASK_MIN_PADDING, ARUCO_MASK_PADDING,
+    WALL_ENTRY_MARKER_ID,
 )
 
 STOP = (0, 0, 0, 0)
@@ -62,7 +63,7 @@ class AlignController:
         self.ready = False
 
     def velocity(self, position, normal, target_distance=ARUCO_ALIGN_DISTANCE_CM,
-                 target_y=None):
+                 target_y=None, *, center_lateral=True):
         """Return (RC, aligned), using the plane normal in camera coordinates.
 
         The normal points into the marker (positive camera Z). At the current
@@ -90,7 +91,10 @@ class AlignController:
         # n dot t is perpendicular distance. Account for fixed camera height
         # when solving for target X/Z, including markers tilted vertically.
         heading = degrees(atan2(nx, nz))
-        if target_distance is None:
+        if not center_lateral:
+            distance_error = 0.0 if target_distance is None else nx*x + ny*y + nz*z - target_distance
+            errors = (0.0, distance_error, heading)
+        elif target_distance is None:
             errors = (x, 0.0, heading)
         else:
             scale = (target_distance - ny*y) / horizontal_squared
@@ -250,6 +254,9 @@ def marker_plane(pose):
 def align_marker(frame, marker_id, detection, vision, controller,
                  target_distance=ARUCO_ALIGN_DISTANCE_CM, target_y=0):
     """Draw the current detection and calculate alignment for its target pose."""
+    center_lateral = marker_id != WALL_ENTRY_MARKER_ID
+    if not center_lateral:
+        target_y = None
     pose, corners, ids = detection
     if ids is not None:
         cv2.aruco.drawDetectedMarkers(frame, corners, ids)
@@ -262,7 +269,8 @@ def align_marker(frame, marker_id, detection, vision, controller,
     rotation_vector, position = pose
     cv2.drawFrameAxes(frame, vision.intrinsic, vision.distortion,
                       rotation_vector, position, vision.size / 2)
-    command, aligned = controller.velocity(position, normal, target_distance=target_distance, target_y=target_y)
+    command, aligned = controller.velocity(
+        position, normal, target_distance=target_distance, target_y=target_y, center_lateral=center_lateral)
     heading = degrees(atan2(normal[0], normal[2]))
     target = '' if target_distance is None else f'/{target_distance:g}'
     status = f'Align ID {marker_id} | Plane {distance:.1f}{target} cm | Yaw {heading:.1f} deg'
