@@ -13,7 +13,8 @@ from .config import (
     ARUCO_MASK_BOTTOM_PADDING, ARUCO_MASK_HOLD, ARUCO_MASK_MIN_PADDING, ARUCO_MASK_PADDING,
     LANDING_ALIGN_MAX_YAW_SPEED, LANDING_MARKER_ID, MIN_FLIGHT_TOF,
     UNDER_BOARD_ALIGNMENT_DISTANCE_CM, UNDER_BOARD_ALIGNMENT_HEIGHT_OFFSET_CM,
-    UNDER_BOARD_ALIGNMENT_HEIGHT_TOLERANCE_CM, UNDER_BOARD_MARKER_ID,
+    UNDER_BOARD_ALIGNMENT_HEIGHT_TOLERANCE_CM, UNDER_BOARD_ALIGNMENT_POSITION_TOLERANCE_CM,
+    UNDER_BOARD_ALIGNMENT_YAW_TOLERANCE_DEG, UNDER_BOARD_MARKER_ID,
     WALL_ENTRY_ALIGN_IN_TOLERANCE_GAIN, WALL_ENTRY_ALIGN_VERTICAL_DEADBAND_CM, WALL_ENTRY_MARKER_ID,
 )
 
@@ -67,7 +68,8 @@ class AlignController:
 
     def velocity(self, position, normal, target_distance=ARUCO_ALIGN_DISTANCE_CM,
                  target_y=None, *, vertical_deadband=ARUCO_ALIGN_VERTICAL_DEADBAND,
-                 yaw_speed_limit=ARUCO_ALIGN_MAX_YAW_SPEED, in_tolerance_gain=None, center_on_camera_x=False):
+                 yaw_speed_limit=ARUCO_ALIGN_MAX_YAW_SPEED, in_tolerance_gain=None, center_on_camera_x=False,
+                 position_deadband=ARUCO_ALIGN_POSITION_DEADBAND, yaw_deadband=ARUCO_ALIGN_YAW_DEADBAND):
         """Return (RC, aligned), using the plane normal in camera coordinates.
 
         The normal points into the marker (positive camera Z). At the current
@@ -115,7 +117,7 @@ class AlignController:
             self.ready = True
 
         speeds = []
-        tolerances = (ARUCO_ALIGN_POSITION_DEADBAND, ARUCO_ALIGN_POSITION_DEADBAND, ARUCO_ALIGN_YAW_DEADBAND)
+        tolerances = (position_deadband, position_deadband, yaw_deadband)
         limits = (ARUCO_ALIGN_MAX_HORIZONTAL_SPEED, ARUCO_ALIGN_MAX_HORIZONTAL_SPEED, yaw_speed_limit)
         if target_y is not None:
             tolerances += (vertical_deadband,)
@@ -264,12 +266,16 @@ def align_marker(frame, marker_id, detection, vision, controller,
     is_wall_entry = marker_id == WALL_ENTRY_MARKER_ID
     yaw_speed_limit = LANDING_ALIGN_MAX_YAW_SPEED if marker_id == LANDING_MARKER_ID else ARUCO_ALIGN_MAX_YAW_SPEED
     vertical_deadband = ARUCO_ALIGN_VERTICAL_DEADBAND
+    position_deadband = ARUCO_ALIGN_POSITION_DEADBAND
+    yaw_deadband = ARUCO_ALIGN_YAW_DEADBAND
     if is_wall_entry:
         vertical_deadband = WALL_ENTRY_ALIGN_VERTICAL_DEADBAND_CM
         if in_tolerance_gain is None:
             in_tolerance_gain = WALL_ENTRY_ALIGN_IN_TOLERANCE_GAIN
     elif marker_id == UNDER_BOARD_MARKER_ID:
         vertical_deadband = UNDER_BOARD_ALIGNMENT_HEIGHT_TOLERANCE_CM
+        position_deadband = UNDER_BOARD_ALIGNMENT_POSITION_TOLERANCE_CM
+        yaw_deadband = UNDER_BOARD_ALIGNMENT_YAW_TOLERANCE_DEG
     pose, corners, ids = detection
     if ids is not None:
         cv2.aruco.drawDetectedMarkers(frame, corners, ids)
@@ -285,7 +291,8 @@ def align_marker(frame, marker_id, detection, vision, controller,
     command, aligned = controller.velocity(
         position, normal, target_distance=target_distance, target_y=target_y,
         vertical_deadband=vertical_deadband, yaw_speed_limit=yaw_speed_limit,
-        in_tolerance_gain=in_tolerance_gain, center_on_camera_x=center_on_camera_x)
+        in_tolerance_gain=in_tolerance_gain, center_on_camera_x=center_on_camera_x,
+        position_deadband=position_deadband, yaw_deadband=yaw_deadband)
     target = '' if target_distance is None else f'/{target_distance:g}'
     status = f'Align ID {marker_id} | Plane {distance:.1f}{target} cm'
     if yaw_speed_limit:
