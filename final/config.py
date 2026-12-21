@@ -64,6 +64,7 @@ BOARD_CLIMB_TIMEOUT_SECONDS = 60.0
 BOARD_HEIGHT_TOLERANCE_CM = 10.0
 BOARD_VERTICAL_SPEED_LIMIT = 60
 BOARD_HEIGHT_KP = 1.5
+LINE_VERTICAL_SPEED_SCALE = 1.5
 # Phase 1 marker PID gains (P, I, D), in lateral, forward, yaw, vertical order.
 WALL_ENTRY_ALIGN_GAINS = ((0.60, 0.0, 0.04), (0.55, 0.0, 0.04),
                           (0.35, 0.0, 0.035), (0.60, 0.0, 0.05))
@@ -85,7 +86,6 @@ BLACK_THRESHOLD = 75
 MIN_LINE_WIDTH = 11  # Tune using the original camera resolution.
 JUNCTION_REFERENCE_TAPE_WIDTH_PX = 22  # Typical apparent width in the wall-distance reference video.
 MOVE_SPEED = 20
-LINE_VERTICAL_SPEED_SCALE = 1.5
 JUNCTION_APPROACH_KP = 0.30  # RC speed per camera pixel outside the junction arrival circle.
 HORIZONTAL_LINE_TOLERANCE_DEG = 12
 VERTICAL_LINE_TOLERANCE_DEG = 14
@@ -107,9 +107,11 @@ LOW_FLIGHT_HEIGHT_KP = 1.0
 
 # Phase 3: back away from the Phase 2 exit marker, then turn right.
 WALL_EXIT_BACKOFF_HEIGHT_CM = 130.0
-WALL_EXIT_BACKOFF_DISTANCE_CM = 380.0
+WALL_EXIT_BACKOFF_DISTANCE_CM = 350.0
 WALL_EXIT_BACKOFF_SPEED = 30
 WALL_EXIT_BACKOFF_TIMEOUT_SECONDS = 60.0
+WALL_EXIT_PRE_TURN_DESCENT_TOF_CM = 110.0 # either see a face or reach this height, turn right
+WALL_EXIT_PRE_TURN_DESCENT_SPEED = 20
 WALL_EXIT_TURN_DEGREES = 90
 WALL_EXIT_TURN_TIMEOUT_SECONDS = 24
 UNDER_BOARD_SEARCH_BACK_SPEED = 20

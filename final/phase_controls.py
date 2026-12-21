@@ -24,6 +24,7 @@ PHASE_STAGES = (
     ('Phase 3 - Table', (
         ('reach_backoff_height', f'Reach {WALL_EXIT_BACKOFF_HEIGHT_CM:g} cm'),
         ('back_off', 'Back away from exit marker'),
+        ('descend_before_turn', 'Descend before turn'),
         ('turn_right', 'Turn right 90 degrees'),
         ('align_under_board', 'Find and align marker'),
     )),

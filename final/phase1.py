@@ -194,7 +194,7 @@ class Phase1:
         target_distance = WALL_ENTRY_DOLL_SEARCH_DISTANCE_CM if approaching else ARUCO_ALIGN_DISTANCE_CM
         command, aligned, status = align_marker(
             frame, WALL_ENTRY_MARKER_ID, detection, self.aruco_vision, self.alignment,
-            target_distance=target_distance)
+            target_distance=target_distance, center_on_camera_x=approaching)
         if detection[0] is None:
             self.aligned_frames = 0
             ids = detection[2]

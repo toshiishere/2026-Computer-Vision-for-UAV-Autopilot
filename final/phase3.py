@@ -7,14 +7,16 @@ from .config import (
     UNDER_BOARD_SEARCH_BACK_SPEED, UNDER_BOARD_SEARCH_TIMEOUT_SECONDS,
     WALL_EXIT_BACKOFF_DISTANCE_CM, WALL_EXIT_BACKOFF_HEIGHT_CM,
     WALL_EXIT_BACKOFF_SPEED, WALL_EXIT_BACKOFF_TIMEOUT_SECONDS, WALL_EXIT_MARKER_ID,
+    WALL_EXIT_PRE_TURN_DESCENT_SPEED, WALL_EXIT_PRE_TURN_DESCENT_TOF_CM,
     WALL_EXIT_TURN_DEGREES,
 )
 from .floor_telemetry import FloorTelemetry, altitude_velocity
 
 
 class Phase3:
-    def __init__(self, aruco_vision):
+    def __init__(self, aruco_vision, face_distance):
         self.aruco_vision = aruco_vision
+        self.face_distance = face_distance
         self.alignment = AlignController()
         self.reset()
 
@@ -69,6 +71,15 @@ class Phase3:
         if self.step == 'turn_right':
             self.turn_ready = True
             return STOP, False, f'Right turn ready | {WALL_EXIT_TURN_DEGREES} deg'
+        if self.step == 'descend_before_turn':
+            if tof <= WALL_EXIT_PRE_TURN_DESCENT_TOF_CM:
+                self.step = 'turn_right'
+                return STOP, False, f'ToF {tof:.0f} cm reached | Ready to turn'
+            if self.face_distance.detect(frame) is not None:
+                self.step = 'turn_right'
+                return STOP, False, 'Face detected | Ready to turn'
+            return (0, 0, -WALL_EXIT_PRE_TURN_DESCENT_SPEED, 0), False, (
+                f'Descending before turn | ToF {tof:.0f}/{WALL_EXIT_PRE_TURN_DESCENT_TOF_CM:g} cm')
         if self.step == 'reach_backoff_height' and vertical:
             return (0, 0, vertical, 0), False, f'Reaching backoff height | {status}'
 
@@ -87,9 +98,9 @@ class Phase3:
         if plane is None:
             return STOP, False, f'{marker_status} | {status}'
         _, distance = plane
-        if distance > WALL_EXIT_BACKOFF_DISTANCE_CM:
-            self.step = 'turn_right'
-            return STOP, False, f'Exit marker range {distance:.0f} cm | Braking before right turn'
+        if distance >= WALL_EXIT_BACKOFF_DISTANCE_CM:
+            self.step = 'descend_before_turn'
+            return STOP, False, f'Exit marker range {distance:.0f} cm | Braking before descent'
         reverse = -min(WALL_EXIT_BACKOFF_SPEED, max(8, round((WALL_EXIT_BACKOFF_DISTANCE_CM - distance) * 0.5)))
         return (command[0], reverse, 0, command[3]), False, (
             f'Backoff ID {WALL_EXIT_MARKER_ID} | {distance:.0f}/{WALL_EXIT_BACKOFF_DISTANCE_CM:g} cm | {status}')

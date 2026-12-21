@@ -153,7 +153,7 @@ def main():
         doll_vote.force_route(args.route)
     face_phase = Phase1(face_distance, aruco_vision, doll_vote)
     wall_phase = Phase2(aruco_vision, args.route or DEFAULT_ROUTE)
-    table_phase = Phase3(aruco_vision)
+    table_phase = Phase3(aruco_vision, face_distance)
     landing_phase = Phase4(aruco_vision, doll_vote=landing_vote)
     height_phases = (face_phase, table_phase, landing_phase)
     phases = (face_phase, wall_phase, table_phase, landing_phase)
@@ -416,8 +416,8 @@ def main():
                 rc_command = mission_rc(command)
                 drone.send_rc_control(*rc_command)
             phase = phases[phase_index]
-            if new_frame and rc_command[1] < 0 and (
-                    phase is landing_phase or (phase is table_phase and phase.step == 'align_under_board')):
+            if (new_frame and rc_command[1] < 0
+                    and phase is table_phase and phase.step == 'align_under_board'):
                 face_distance.detect(frame)
             display = (frame if frame is not None else waiting_frame).copy()
             exiting = quit_requested and pending_flight is None

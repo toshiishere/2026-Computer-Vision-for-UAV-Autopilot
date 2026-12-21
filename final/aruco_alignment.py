@@ -67,7 +67,7 @@ class AlignController:
 
     def velocity(self, position, normal, target_distance=ARUCO_ALIGN_DISTANCE_CM,
                  target_y=None, *, vertical_deadband=ARUCO_ALIGN_VERTICAL_DEADBAND,
-                 yaw_speed_limit=ARUCO_ALIGN_MAX_YAW_SPEED, in_tolerance_gain=None):
+                 yaw_speed_limit=ARUCO_ALIGN_MAX_YAW_SPEED, in_tolerance_gain=None, center_on_camera_x=False):
         """Return (RC, aligned), using the plane normal in camera coordinates.
 
         The normal points into the marker (positive camera Z). At the current
@@ -102,7 +102,8 @@ class AlignController:
             errors = (x, 0.0, heading)
         else:
             scale = (target_distance - ny*y) / horizontal_squared
-            errors = (x - scale*nx, z - scale*nz, heading)
+            lateral_error = x if center_on_camera_x else x - scale*nx
+            errors = (lateral_error, z - scale*nz, heading)
         if target_y is not None:
             errors += (target_y - y,)
 
@@ -257,7 +258,8 @@ def marker_plane(pose):
 
 
 def align_marker(frame, marker_id, detection, vision, controller,
-                 target_distance=ARUCO_ALIGN_DISTANCE_CM, target_y=0, *, in_tolerance_gain=None):
+                 target_distance=ARUCO_ALIGN_DISTANCE_CM, target_y=0, *,
+                 in_tolerance_gain=None, center_on_camera_x=False):
     """Draw the current detection and calculate alignment for its target pose."""
     is_wall_entry = marker_id == WALL_ENTRY_MARKER_ID
     yaw_speed_limit = LANDING_ALIGN_MAX_YAW_SPEED if marker_id == LANDING_MARKER_ID else ARUCO_ALIGN_MAX_YAW_SPEED
@@ -283,7 +285,7 @@ def align_marker(frame, marker_id, detection, vision, controller,
     command, aligned = controller.velocity(
         position, normal, target_distance=target_distance, target_y=target_y,
         vertical_deadband=vertical_deadband, yaw_speed_limit=yaw_speed_limit,
-        in_tolerance_gain=in_tolerance_gain)
+        in_tolerance_gain=in_tolerance_gain, center_on_camera_x=center_on_camera_x)
     target = '' if target_distance is None else f'/{target_distance:g}'
     status = f'Align ID {marker_id} | Plane {distance:.1f}{target} cm'
     if yaw_speed_limit:
