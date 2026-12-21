@@ -3,7 +3,7 @@ import cv2
 
 from .aruco_alignment import AlignController, STOP, align_marker, align_under_board_marker, marker_plane
 from .config import (
-    ARUCO_ALIGN_HOLD_FRAMES, MIN_FLIGHT_TOF, UNDER_BOARD_MARKER_ID,
+    MIN_FLIGHT_TOF, PHASE3_ID3_IN_TOLERANCE_GAIN, UNDER_BOARD_ALIGNMENT_HOLD_FRAMES, UNDER_BOARD_MARKER_ID,
     UNDER_BOARD_SEARCH_BACK_SPEED, UNDER_BOARD_SEARCH_TIMEOUT_SECONDS,
     WALL_EXIT_BACKOFF_DISTANCE_CM, WALL_EXIT_BACKOFF_HEIGHT_CM,
     WALL_EXIT_BACKOFF_SPEED, WALL_EXIT_BACKOFF_TIMEOUT_SECONDS, WALL_EXIT_MARKER_ID,
@@ -111,8 +111,8 @@ class Phase3:
 
         self.started = None
         command, aligned, status = align_under_board_marker(
-            frame, detection, self.aruco_vision, self.alignment, tof)
+            frame, detection, self.aruco_vision, self.alignment, tof, in_tolerance_gain=PHASE3_ID3_IN_TOLERANCE_GAIN)
         self.aligned_frames = self.aligned_frames + 1 if aligned else 0
-        if self.aligned_frames >= ARUCO_ALIGN_HOLD_FRAMES:
+        if self.aligned_frames >= UNDER_BOARD_ALIGNMENT_HOLD_FRAMES:
             return STOP, True, f'ID {UNDER_BOARD_MARKER_ID} aligned | Ready for Phase 4'
         return command, False, status

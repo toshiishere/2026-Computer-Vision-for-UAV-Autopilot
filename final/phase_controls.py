@@ -11,6 +11,8 @@ PHASE_STAGES = (
         ('climb', 'Climb'),
         ('cross', 'Cross board'),
         ('seek_entry', 'Descend to find marker'),
+        ('approach_entry', 'Approach ID 1 for doll vote'),
+        ('find_doll', 'Back up to find doll'),
         ('align_entry', 'Align entry marker'),
     )),
     ('Phase 2 - Wall', (
@@ -54,7 +56,8 @@ class PhaseControls:
 
     def draw(self, frame, phase_index, stage):
         height, width = frame.shape[:2]
-        display = np.zeros((max(height, 720), width + 244, 3), dtype=np.uint8)
+        panel_height = 58 + sum(29 * (len(stages) + 1) + 6 for _, stages in PHASE_STAGES)
+        display = np.zeros((max(height, panel_height), width + 244, 3), dtype=np.uint8)
         display[:height, :width] = frame
         display[:, width:] = (26, 26, 30)
         font = cv2.FONT_HERSHEY_SIMPLEX

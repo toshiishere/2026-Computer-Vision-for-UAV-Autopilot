@@ -383,7 +383,7 @@ def main():
                         command = STOP
                         if phase_index + 1 < len(phases):
                             if phase is face_phase:
-                                wall_phase.select_route(doll_vote.route)
+                                wall_phase.select_route(face_phase.doll_route or DEFAULT_ROUTE)
                             phase_index += 1
                             if phase is table_phase:
                                 landing_phase.reset('descend_under_board')

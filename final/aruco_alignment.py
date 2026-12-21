@@ -14,7 +14,7 @@ from .config import (
     LANDING_ALIGN_MAX_YAW_SPEED, LANDING_MARKER_ID, MIN_FLIGHT_TOF,
     UNDER_BOARD_ALIGNMENT_DISTANCE_CM, UNDER_BOARD_ALIGNMENT_HEIGHT_OFFSET_CM,
     UNDER_BOARD_ALIGNMENT_HEIGHT_TOLERANCE_CM, UNDER_BOARD_MARKER_ID,
-    WALL_ENTRY_ALIGN_VERTICAL_DEADBAND_CM, WALL_ENTRY_MARKER_ID,
+    WALL_ENTRY_ALIGN_IN_TOLERANCE_GAIN, WALL_ENTRY_ALIGN_VERTICAL_DEADBAND_CM, WALL_ENTRY_MARKER_ID,
 )
 
 STOP = (0, 0, 0, 0)
@@ -66,8 +66,8 @@ class AlignController:
         self.ready = False
 
     def velocity(self, position, normal, target_distance=ARUCO_ALIGN_DISTANCE_CM,
-                 target_y=None, *, center_lateral=True, vertical_deadband=ARUCO_ALIGN_VERTICAL_DEADBAND,
-                 yaw_speed_limit=ARUCO_ALIGN_MAX_YAW_SPEED):
+                 target_y=None, *, vertical_deadband=ARUCO_ALIGN_VERTICAL_DEADBAND,
+                 yaw_speed_limit=ARUCO_ALIGN_MAX_YAW_SPEED, in_tolerance_gain=None):
         """Return (RC, aligned), using the plane normal in camera coordinates.
 
         The normal points into the marker (positive camera Z). At the current
@@ -95,9 +95,9 @@ class AlignController:
         # n dot t is perpendicular distance. Account for fixed camera height
         # when solving for target X/Z, including markers tilted vertically.
         heading = degrees(atan2(nx, nz))
-        if not center_lateral or yaw_speed_limit == 0:
+        if yaw_speed_limit == 0:
             distance_error = 0.0 if target_distance is None else nx*x + ny*y + nz*z - target_distance
-            errors = (x if center_lateral else 0.0, distance_error, heading if yaw_speed_limit else 0.0)
+            errors = (x, distance_error, 0.0)
         elif target_distance is None:
             errors = (x, 0.0, heading)
         else:
@@ -119,12 +119,13 @@ class AlignController:
         if target_y is not None:
             tolerances += (vertical_deadband,)
             limits += (ARUCO_ALIGN_MAX_VERTICAL_SPEED,)
+        in_tolerance = all(abs(e) <= tol for e, tol in zip(errors, tolerances))
+        gain = in_tolerance_gain if in_tolerance and in_tolerance_gain is not None else 1.0
         for pid, error, tolerance, limit in zip(self.axes, errors, tolerances, limits):
-            output = pid.update(error, now)
-            speeds.append(0 if abs(error) <= tolerance else
+            output = pid.update(error, now) * gain
+            speeds.append(0 if in_tolerance_gain is None and abs(error) <= tolerance else
                           int(round(max(-limit, min(limit, output)))))
 
-        in_tolerance = all(abs(e) <= tol for e, tol in zip(errors, tolerances))
         lr, fb, yaw = speeds[:3]
         vertical = speeds[3] if target_y is not None else 0
         return (lr, fb, vertical, yaw), in_tolerance
@@ -256,13 +257,15 @@ def marker_plane(pose):
 
 
 def align_marker(frame, marker_id, detection, vision, controller,
-                 target_distance=ARUCO_ALIGN_DISTANCE_CM, target_y=0):
+                 target_distance=ARUCO_ALIGN_DISTANCE_CM, target_y=0, *, in_tolerance_gain=None):
     """Draw the current detection and calculate alignment for its target pose."""
     is_wall_entry = marker_id == WALL_ENTRY_MARKER_ID
     yaw_speed_limit = LANDING_ALIGN_MAX_YAW_SPEED if marker_id == LANDING_MARKER_ID else ARUCO_ALIGN_MAX_YAW_SPEED
     vertical_deadband = ARUCO_ALIGN_VERTICAL_DEADBAND
     if is_wall_entry:
         vertical_deadband = WALL_ENTRY_ALIGN_VERTICAL_DEADBAND_CM
+        if in_tolerance_gain is None:
+            in_tolerance_gain = WALL_ENTRY_ALIGN_IN_TOLERANCE_GAIN
     elif marker_id == UNDER_BOARD_MARKER_ID:
         vertical_deadband = UNDER_BOARD_ALIGNMENT_HEIGHT_TOLERANCE_CM
     pose, corners, ids = detection
@@ -279,7 +282,8 @@ def align_marker(frame, marker_id, detection, vision, controller,
                       rotation_vector, position, vision.size / 2)
     command, aligned = controller.velocity(
         position, normal, target_distance=target_distance, target_y=target_y,
-        center_lateral=not is_wall_entry, vertical_deadband=vertical_deadband, yaw_speed_limit=yaw_speed_limit)
+        vertical_deadband=vertical_deadband, yaw_speed_limit=yaw_speed_limit,
+        in_tolerance_gain=in_tolerance_gain)
     target = '' if target_distance is None else f'/{target_distance:g}'
     status = f'Align ID {marker_id} | Plane {distance:.1f}{target} cm'
     if yaw_speed_limit:
@@ -292,12 +296,12 @@ def align_marker(frame, marker_id, detection, vision, controller,
     return command, aligned, status
 
 
-def align_under_board_marker(frame, detection, vision, controller, tof):
+def align_under_board_marker(frame, detection, vision, controller, tof, *, in_tolerance_gain=None):
     """Align to ID 3's pose, using ToF to protect floor clearance."""
     command, aligned, status = align_marker(
         frame, UNDER_BOARD_MARKER_ID, detection, vision, controller,
         target_distance=UNDER_BOARD_ALIGNMENT_DISTANCE_CM,
-        target_y=-UNDER_BOARD_ALIGNMENT_HEIGHT_OFFSET_CM)
+        target_y=-UNDER_BOARD_ALIGNMENT_HEIGHT_OFFSET_CM, in_tolerance_gain=in_tolerance_gain)
     if tof <= MIN_FLIGHT_TOF:
         return (0, 0, max(0, command[2]), 0), False, f'{status} | Low floor clearance'
     return command, aligned, status

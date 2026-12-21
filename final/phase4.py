@@ -4,11 +4,12 @@ import numpy as np
 
 from .aruco_alignment import AlignController, STOP, align_marker, align_under_board_marker
 from .config import (
-    ARUCO_ALIGN_HOLD_FRAMES, DEFAULT_ROUTE, LANDING_ALIGNMENT_DISTANCE_CM, LANDING_APPROACH_HEIGHT_CM,
+    ARUCO_ALIGN_HOLD_FRAMES, DEFAULT_ROUTE, LANDING_ALIGNMENT_DISTANCE_CM,
+    LANDING_ALIGN_PID_GAINS, LANDING_APPROACH_HEIGHT_CM,
     LANDING_MARKER_ID, LANDING_PAIR_HOLD_FRAMES, LANDING_PASS_DISTANCE_CM,
     LANDING_SEARCH_BACK_SPEED, LANDING_SEARCH_YAW_SPEED,
-    LANDING_TARGET_LOST_FRAMES, LOW_FLIGHT_HEIGHT_CM,
-    UNDER_BOARD_MARKER_ID,
+    LANDING_TARGET_LOST_FRAMES, LOW_FLIGHT_HEIGHT_CM, PHASE4_ALIGNMENT_PID_GAIN_SCALE,
+    UNDER_BOARD_ALIGNMENT_HOLD_FRAMES, UNDER_BOARD_MARKER_ID,
 )
 from .floor_telemetry import FloorTelemetry, altitude_velocity
 
@@ -17,6 +18,9 @@ class Phase4:
     def __init__(self, aruco_vision, route=DEFAULT_ROUTE, doll_vote=None):
         self.aruco_vision = aruco_vision
         self.alignment = AlignController()
+        landing_gains = tuple(tuple(gain * PHASE4_ALIGNMENT_PID_GAIN_SCALE for gain in axis)
+                              for axis in LANDING_ALIGN_PID_GAINS)
+        self.landing_alignment = AlignController(landing_gains)
         self.route = route
         self.doll_vote = doll_vote
         self.reset()
@@ -43,6 +47,7 @@ class Phase4:
         self.marker_pair_frames = 0
         self.marker_missing_frames = 0
         self.alignment.reset()
+        self.landing_alignment.reset()
 
     def clear_landing_target(self):
         self.marker_center = None
@@ -105,7 +110,7 @@ class Phase4:
         command, aligned, status = align_under_board_marker(
             frame, detection, self.aruco_vision, self.alignment, self.altitude.tof)
         self.aligned_frames = self.aligned_frames + 1 if aligned else 0
-        if self.aligned_frames >= ARUCO_ALIGN_HOLD_FRAMES:
+        if self.aligned_frames >= UNDER_BOARD_ALIGNMENT_HOLD_FRAMES:
             self.step = 'descend_under_board'
             self.reset_tracking()
             return STOP, False, f'ID {UNDER_BOARD_MARKER_ID} aligned | Ready for under-board pass'
@@ -142,7 +147,7 @@ class Phase4:
             if detections:
                 _, corners = detections[0]
                 marker_right = corners[..., 0].mean() >= frame.shape[1] / 2
-                yaw = -LANDING_SEARCH_YAW_SPEED if marker_right else LANDING_SEARCH_YAW_SPEED
+                yaw = LANDING_SEARCH_YAW_SPEED if marker_right else -LANDING_SEARCH_YAW_SPEED
                 ids = np.array([[LANDING_MARKER_ID]], dtype=np.int32)
                 cv2.aruco.drawDetectedMarkers(frame, [corners], ids)
                 status += ' | Looking left' if marker_right else ' | Looking right'
@@ -163,7 +168,7 @@ class Phase4:
         target = self.landing_marker(detections)
         if target is None:
             self.aligned_frames = 0
-            self.alignment.reset()
+            self.landing_alignment.reset()
             self.marker_missing_frames += 1
             if self.marker_missing_frames >= LANDING_TARGET_LOST_FRAMES:
                 return STOP, True, f'{landing} target lost'
@@ -173,7 +178,7 @@ class Phase4:
         pose, corners = target
         detection = (pose, [corners], np.array([[LANDING_MARKER_ID]], dtype=np.int32))
         command, aligned, status = align_marker(
-            frame, LANDING_MARKER_ID, detection, self.aruco_vision, self.alignment,
+            frame, LANDING_MARKER_ID, detection, self.aruco_vision, self.landing_alignment,
             target_distance=LANDING_ALIGNMENT_DISTANCE_CM, target_y=None)
         self.aligned_frames = self.aligned_frames + 1 if aligned and not vertical else 0
         if self.target_side:

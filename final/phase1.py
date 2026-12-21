@@ -4,13 +4,15 @@ from statistics import median
 
 import cv2
 
-from .aruco_alignment import AlignController, AlignmentPID, STOP, align_marker
+from .aruco_alignment import AlignController, AlignmentPID, STOP, align_marker, marker_plane
 from .cas import FaceDistance, face_correction
 from .config import (
-    ARUCO_ALIGN_HOLD_FRAMES, BOARD_CLIMB_TIMEOUT_SECONDS, BOARD_CROSS_SPEED, BOARD_CROSS_TIMEOUT_SECONDS,
+    ARUCO_ALIGN_DISTANCE_CM, ARUCO_ALIGN_HOLD_FRAMES, ARUCO_ALIGN_POSITION_DEADBAND,
+    BOARD_CLIMB_TIMEOUT_SECONDS, BOARD_CROSS_SPEED, BOARD_CROSS_TIMEOUT_SECONDS,
     BOARD_FLIGHT_HEIGHT_CM, BOARD_HEIGHT_KP, BOARD_HEIGHT_TOLERANCE_CM, BOARD_VERTICAL_SPEED_LIMIT,
     FACE_APPROACH_MAX_SPEED, FACE_CENTER_TOLERANCE_CM, FACE_DISTANCE_TOLERANCE_CM,
     MIN_FLIGHT_TOF, WALL_ENTRY_ALIGN_DERIVATIVE_FILTER_SECONDS, WALL_ENTRY_ALIGN_GAINS,
+    WALL_ENTRY_DOLL_SEARCH_DISTANCE_CM, WALL_ENTRY_DOLL_VOTE_THRESHOLD,
     WALL_ENTRY_FACE_DISTANCE_CM, WALL_ENTRY_FACE_HEIGHT_CM, WALL_ENTRY_FACE_HEIGHT_PID_GAINS,
     WALL_ENTRY_FACE_HEIGHT_TOLERANCE_CM, WALL_ENTRY_FACE_MEDIAN_FRAMES,
     WALL_ENTRY_FACE_PID_DERIVATIVE_FILTER_SECONDS, WALL_ENTRY_FACE_PID_GAINS,
@@ -45,6 +47,7 @@ class Phase1:
         self.started = None
         self.cross_started = None
         self.cross_barometer_cm = None
+        self.selected_doll_route = None
         self.altitude = FloorTelemetry()
         self.reset_tracking()
 
@@ -55,8 +58,14 @@ class Phase1:
         self.active_face_pids.clear()
         self.altitude.reset_reference_samples()
         self.alignment.reset()
-        if self.doll_vote is not None:
+        if self.doll_vote is not None and self.selected_doll_route is None:
             self.doll_vote.reset()
+
+    @property
+    def doll_route(self):
+        if self.doll_vote is None:
+            return None
+        return self.doll_vote.forced_route or self.selected_doll_route
 
     def resume(self, now, paused_since):
         self.reset_tracking()
@@ -129,11 +138,11 @@ class Phase1:
 
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
         detection = self.aruco_vision.detect(gray, WALL_ENTRY_MARKER_ID, now)
-        if self.step == 'align_entry':
+        if self.step in ('approach_entry', 'find_doll', 'align_entry'):
             return self.align_entry(frame, detection, tof, now)
         pose, _, ids = detection
         if pose is not None or (ids is not None and WALL_ENTRY_MARKER_ID in ids):
-            self.step = 'align_entry'
+            self.step = 'approach_entry'
             self.alignment.reset()
             return STOP, False, f'ArUco ID {WALL_ENTRY_MARKER_ID} acquired | Braking'
 
@@ -158,15 +167,34 @@ class Phase1:
         return round(max(-FACE_APPROACH_MAX_SPEED, min(FACE_APPROACH_MAX_SPEED, speed)))
 
     def align_entry(self, frame, detection, tof, now):
-        if self.doll_vote is not None:
+        if self.doll_vote is not None and self.doll_route is None:
             _, corners, ids = detection
             marker = None
             if ids is not None:
                 marker = next((points for marker_id, points in zip(ids.flat, corners)
                                if marker_id == WALL_ENTRY_MARKER_ID), None)
             self.doll_vote.update(frame, marker, now)
+            if abs(self.doll_vote.counter) > WALL_ENTRY_DOLL_VOTE_THRESHOLD:
+                self.selected_doll_route = self.doll_vote.route
+        doll_decided = self.doll_vote is None or self.doll_route is not None
+        vote_status = ''
+        if self.doll_vote is not None:
+            vote_status = f' | Doll vote {self.doll_vote.counter:+d}'
+            if self.doll_route is not None:
+                vote_status += f' | Route {self.doll_route}'
+
+        if self.step == 'find_doll':
+            if doll_decided:
+                self.step = 'align_entry'
+                self.alignment.reset()
+                return STOP, False, f'Doll decided | Returning to ID {WALL_ENTRY_MARKER_ID}{vote_status}'
+            return self.recover_entry_marker(tof, f'Finding doll under ID {WALL_ENTRY_MARKER_ID}{vote_status}')
+
+        approaching = self.step == 'approach_entry'
+        target_distance = WALL_ENTRY_DOLL_SEARCH_DISTANCE_CM if approaching else ARUCO_ALIGN_DISTANCE_CM
         command, aligned, status = align_marker(
-            frame, WALL_ENTRY_MARKER_ID, detection, self.aruco_vision, self.alignment)
+            frame, WALL_ENTRY_MARKER_ID, detection, self.aruco_vision, self.alignment,
+            target_distance=target_distance)
         if detection[0] is None:
             self.aligned_frames = 0
             ids = detection[2]
@@ -176,20 +204,26 @@ class Phase1:
         if command[2] < 0 and tof <= MIN_FLIGHT_TOF:
             command = (command[0], command[1], 0, command[3])
             status += ' | Descent held for clearance'
+        if approaching:
+            plane = marker_plane(detection[0])
+            if plane is not None and abs(plane[1] - target_distance) <= ARUCO_ALIGN_POSITION_DEADBAND:
+                self.alignment.reset()
+                self.step = 'align_entry' if doll_decided else 'find_doll'
+                if not doll_decided:
+                    return self.recover_entry_marker(tof, f'Finding doll under ID {WALL_ENTRY_MARKER_ID}{vote_status}')
+                return STOP, False, f'Doll decided | Final ID {WALL_ENTRY_MARKER_ID} alignment{vote_status}'
+            return command, False, status + vote_status
         self.aligned_frames = self.aligned_frames + 1 if aligned else 0
-        ready = self.aligned_frames >= ARUCO_ALIGN_HOLD_FRAMES
-        if self.doll_vote is not None:
-            if self.doll_vote.route is None:
-                return command, False, f'{status} | Doll vote {self.doll_vote.counter:+d}'
-            status += f' | Route {self.doll_vote.route} ({self.doll_vote.counter:+d})'
-        return command, ready, status
+        ready = doll_decided and self.aligned_frames >= ARUCO_ALIGN_HOLD_FRAMES
+        return command, ready, status + vote_status
 
-    def recover_entry_marker(self, tof):
+    def recover_entry_marker(self, tof, status=None):
+        status = status or f'ID {WALL_ENTRY_MARKER_ID} missing'
         if tof <= MIN_FLIGHT_TOF + BOARD_HEIGHT_TOLERANCE_CM:
-            return STOP, False, f'ID {WALL_ENTRY_MARKER_ID} missing | Clearance too low for recovery'
+            return STOP, False, f'{status} | Clearance too low for recovery'
         self.recovering_entry = True
         return (0, -WALL_ENTRY_RECOVERY_BACK_SPEED, -WALL_ENTRY_RECOVERY_DOWN_SPEED, 0), False, (
-            f'ID {WALL_ENTRY_MARKER_ID} missing | Descending and backing up')
+            f'{status} | Descending and backing up')
 
     @staticmethod
     def vertical_velocity(error):
