@@ -11,7 +11,7 @@ from .aruco_alignment import STOP
 from .tree_route import ChristmasFollower, JUNCTION_CONFIRM_RADIUS_PX, TREE_ROUTES
 
 
-COURSE_IMAGE = Path(__file__).with_name('handdrawntree.png')
+COURSE_IMAGE = Path(__file__).with_name('phase2_course.png')
 # Coordinates of the header, illustrations, and marker labels on the PDF raster.
 COURSE_EXCLUSIONS = {
     'phase2_course.png': (
@@ -21,10 +21,10 @@ COURSE_EXCLUSIONS = {
 }
 CAMERA_WIDTH, CAMERA_HEIGHT = 960, 720
 ZOOM_LEVELS = (0.95, 1.0, 1.15, 1.25, 1.5, 1.75, 2, 3, 4)
-# ENTRY = (912, 465)
-# EXIT = (208, 422)
-ENTRY = (1571, 440)
-EXIT = (90, 337)
+ENTRY = (912, 550)
+EXIT = (208, 422)
+# ENTRY = (1571, 440)
+# EXIT = (90, 337)
 EXIT_RADIUS = 58
 STEP_SECONDS = 0.08
 PIXELS_PER_SECOND_PER_RC = np.array((4.0, -2.0))

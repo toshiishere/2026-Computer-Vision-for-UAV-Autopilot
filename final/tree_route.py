@@ -429,11 +429,25 @@ class ChristmasFollower:
         line = min(candidates, key=lambda segment: np.linalg.norm(segment.nearest(anchor) - anchor),
                    default=None)
         target = vertex
-        if target is None and line is not None:
-            edge = window_edge(line, w, h)
-            if (np.linalg.norm(line.nearest(center) - center) <= LINE_TRACK_RADIUS_PX
-                    and (edge - center) @ direction > 3):
-                target = edge
+        if target is None:
+            usable = []
+            for candidate in candidates:
+                distance = np.linalg.norm(candidate.nearest(center) - center)
+                if distance > LINE_TRACK_RADIUS_PX:
+                    continue
+                edge = window_edge(candidate, w, h)
+                if (edge - center) @ direction <= 3:
+                    continue
+                if source is None:
+                    anchor_distance = distance
+                else:
+                    # A fragment can start beyond the junction while lying on the same tape.
+                    anchor_distance = abs(cross(candidate.direction, source - candidate.start))
+                    if anchor_distance > 2 * tape_width:
+                        continue
+                usable.append((anchor_distance, distance, candidate, edge))
+            if usable:
+                _, _, line, target = min(usable, key=lambda fit: fit[:2])
         self.has_line = target is not None
         command = STOP
         if target is None:
