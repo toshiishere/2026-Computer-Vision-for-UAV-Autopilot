@@ -1,4 +1,4 @@
-# Runtime packages for the upstream YOLOv7 checkout. OpenCV and NumPy come
+# Runtime packages for the bundled YOLOv7 code. OpenCV and NumPy come
 # from the main project, so this avoids replacing its OpenCV contrib build.
 torch>=2.6
 torchvision>=0.21

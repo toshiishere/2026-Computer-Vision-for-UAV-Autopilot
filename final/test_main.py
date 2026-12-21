@@ -38,7 +38,7 @@ def main():
                         help='Show the perpendicular distance to this ArUco marker (0–249).')
     parser.add_argument('--calibration', type=Path, default=CALIBRATION_PATH)
     parser.add_argument('--marker-size', type=float, default=ARUCO_MARKER_SIZE_CM)
-    parser.add_argument('--yolo', action='store_true', help='Show YOLO detections from final/best.pt.')
+    parser.add_argument('--yolo', action='store_true', help=f'Show YOLO detections from {DOLL_WEIGHTS_PATH.name}.')
     parser.add_argument('--yolov7-dir', type=Path, default=DOLL_YOLOV7_PATH)
     args = parser.parse_args()
 
@@ -59,7 +59,7 @@ def main():
     from djitellopy import Tello
 
     drone = Tello()
-    window = 'Tello YOLO test - best.pt' if detector is not None else 'Tello camera test'
+    window = f'Tello YOLO test - {DOLL_WEIGHTS_PATH.name}' if detector is not None else 'Tello camera test'
     recording = RunRecording('yolo_test' if detector is not None else 'camera_test')
     streaming = False
     last_display = None

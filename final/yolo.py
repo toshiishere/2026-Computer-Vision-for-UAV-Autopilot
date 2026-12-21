@@ -1,4 +1,5 @@
 import argparse
+import sys
 import time
 from pathlib import Path
 
@@ -7,18 +8,19 @@ import torch
 import torch.backends.cudnn as cudnn
 from numpy import random
 
+if __package__ in (None, ''):
+    from config import DOLL_WEIGHTS_PATH, DOLL_YOLOV7_PATH, YOLO_CONFIDENCE_THRESHOLD
+else:
+    from .config import DOLL_WEIGHTS_PATH, DOLL_YOLOV7_PATH, YOLO_CONFIDENCE_THRESHOLD
+
+sys.path.insert(0, str(DOLL_YOLOV7_PATH))
+
 from models.experimental import attempt_load
 from utils.datasets import LoadStreams, LoadImages
 from utils.general import check_img_size, check_requirements, check_imshow, non_max_suppression, apply_classifier, \
     scale_coords, xyxy2xywh, strip_optimizer, set_logging, increment_path
 from utils.plots import plot_one_box
 from utils.torch_utils import select_device, load_classifier, time_synchronized, TracedModel
-
-if __package__ in (None, ''):
-    from config import YOLO_CONFIDENCE_THRESHOLD
-else:
-    from .config import YOLO_CONFIDENCE_THRESHOLD
-
 
 def detect(save_img=False):
     source, weights, view_img, save_txt, imgsz, trace = opt.source, opt.weights, opt.view_img, opt.save_txt, opt.img_size, not opt.no_trace
@@ -170,7 +172,7 @@ def detect(save_img=False):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser()
-    parser.add_argument('--weights', nargs='+', type=str, default='yolov7.pt', help='model.pt path(s)')
+    parser.add_argument('--weights', nargs='+', type=str, default=str(DOLL_WEIGHTS_PATH), help='model.pt path(s)')
     parser.add_argument('--source', type=str, default='inference/images', help='source')  # file/folder, 0 for webcam
     parser.add_argument('--img-size', type=int, default=640, help='inference size (pixels)')
     parser.add_argument('--conf-thres', type=float, default=YOLO_CONFIDENCE_THRESHOLD,
