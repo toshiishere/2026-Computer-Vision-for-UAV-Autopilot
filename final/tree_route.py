@@ -217,6 +217,52 @@ def thin_tape(tape):
     return centerline
 
 
+def mask_ceiling(tape):
+    """Remove a broad, top-connected dark region above the cabinet edge."""
+    height, width = tape.shape
+    blocks = 24
+    search_bottom = height // 3
+    dark_depth = round(2 * JUNCTION_REFERENCE_TAPE_WIDTH_PX)
+    light_depth = max(12, round(JUNCTION_REFERENCE_TAPE_WIDTH_PX / 2))
+    if search_bottom <= dark_depth or width < blocks:
+        return
+
+    dark = cv2.resize(tape[:search_bottom + light_depth].astype(np.float32) / 255,
+                      (blocks, search_bottom + light_depth), interpolation=cv2.INTER_AREA)
+    sums = np.vstack((np.zeros((1, blocks)), np.cumsum(dark, axis=0)))
+    rows = np.arange(dark_depth, search_bottom)
+    above = (sums[rows] - sums[rows - dark_depth]) / dark_depth
+    below = (sums[rows + light_depth] - sums[rows]) / light_depth
+
+    # Tape is too narrow to fill the upper band and usually has light wall above it.
+    edge_depth = 5
+    contrast = (2 * sums[rows] - sums[rows - edge_depth] - sums[rows + edge_depth]) / edge_depth
+    valid = ((above >= 0.75) & (below <= 0.25) & (sums[rows] / rows[:, None] >= 0.65)
+             & (contrast >= 0.4))
+    columns = np.flatnonzero(valid.any(axis=0))
+    if columns.size < 16:
+        return
+
+    edge_rows = rows[np.argmax(np.where(valid[:, columns], contrast[:, columns], -1), axis=0)]
+    x = (columns + 0.5) * width / blocks
+    first, second = np.triu_indices(columns.size, 1)
+    wide = x[second] - x[first] >= width / 3
+    if not wide.any():
+        return
+    left, right = first[wide], second[wide]
+    slope = float(np.median((edge_rows[right] - edge_rows[left]) / (x[right] - x[left])))
+    intercept = float(np.median(edge_rows - slope * x))
+    inliers = np.abs(edge_rows - (slope * x + intercept)) <= 8
+    if abs(slope) > 0.12 or np.count_nonzero(inliers) < 16 or np.ptp(x[inliers]) < 0.6 * width:
+        return
+
+    # End the mask a few pixels above the estimated edge to leave the wall intact.
+    left_bottom = int(intercept) - 5
+    right_bottom = int(intercept + slope * (width - 1)) - 5
+    polygon = np.array(((0, 0), (width - 1, 0), (width - 1, right_bottom), (0, left_bottom)), dtype=np.int32)
+    cv2.fillConvexPoly(tape, polygon, 0)
+
+
 def tape_segments(lines):
     segments = []
     for x0, y0, x1, y1 in lines:
@@ -405,16 +451,16 @@ class ChristmasFollower:
             if distance > JUNCTION_CONFIRM_RADIUS_PX:
                 self.recovery_status = f'Returning to {source_id}'
                 return self.move_in_image(delta / distance, LINE_RECOVERY_SPEED)
-            self.recovery_status = f'At {source_id} | Looking for next line'
-            return STOP
+            self.recovery_status = f'At {source_id} | Backing up to find next line'
+            return (0, -LINE_RECOVERY_SPEED, 0, 0)
         if self.recovery_started is None:
             self.recovery_started = now
         if (source_id != 'ID 1' and self.travel_direction is not None
                 and now - self.recovery_started < LINE_RECOVERY_TIMEOUT_SECONDS):
             self.recovery_status = f'Retracing toward {source_id}'
             return self.move_in_image(-self.travel_direction, LINE_RECOVERY_SPEED)
-        self.recovery_status = 'Holding to find line'
-        return STOP
+        self.recovery_status = 'Backing up to find line'
+        return (0, -LINE_RECOVERY_SPEED, 0, 0)
 
     @staticmethod
     def move_in_image(direction, speed):
@@ -428,6 +474,7 @@ class ChristmasFollower:
         self.last_frame = now
         gray = cv2.GaussianBlur(gray, (GAUSSIAN_BLUR_SIZE,) * 2, 0)
         _, tape = cv2.threshold(gray, BLACK_THRESHOLD, 255, cv2.THRESH_BINARY_INV)
+        mask_ceiling(tape)
         tape = cv2.morphologyEx(cv2.bitwise_and(tape, valid_mask), cv2.MORPH_OPEN, self.kernel)
         edges = cv2.Canny(tape, 50, 150)
         centerline = thin_tape(tape)

@@ -87,7 +87,8 @@ WALL_EXIT_MARKER_ID = 2
 GAUSSIAN_BLUR_SIZE = 5
 BLACK_THRESHOLD = 75
 MIN_LINE_WIDTH = 11  # Tune using the original camera resolution.
-JUNCTION_REFERENCE_TAPE_WIDTH_PX = 22  # Typical apparent width in the wall-distance reference video.
+# Reference tape measured 22 px at 100 cm. Projected width scales inversely with distance.
+JUNCTION_REFERENCE_TAPE_WIDTH_PX = 22.0 * 100.0 / PHASE2_ARUCO_ALIGNMENT_DISTANCE_CM
 MOVE_SPEED = 20
 JUNCTION_APPROACH_KP = 0.30  # RC speed per camera pixel outside the junction arrival circle.
 HORIZONTAL_LINE_TOLERANCE_DEG = 12
