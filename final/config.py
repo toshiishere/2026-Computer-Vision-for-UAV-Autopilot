@@ -85,6 +85,7 @@ BLACK_THRESHOLD = 75
 MIN_LINE_WIDTH = 11  # Tune using the original camera resolution.
 JUNCTION_REFERENCE_TAPE_WIDTH_PX = 22  # Typical apparent width in the wall-distance reference video.
 MOVE_SPEED = 20
+LINE_VERTICAL_SPEED_SCALE = 1.5
 JUNCTION_APPROACH_KP = 0.30  # RC speed per camera pixel outside the junction arrival circle.
 HORIZONTAL_LINE_TOLERANCE_DEG = 12
 VERTICAL_LINE_TOLERANCE_DEG = 14

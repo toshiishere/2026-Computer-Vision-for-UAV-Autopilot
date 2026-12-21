@@ -1,5 +1,6 @@
 """Follow detected tape segments using the junction order in the wall-course PDF."""
 from dataclasses import dataclass
+from functools import lru_cache
 from itertools import combinations, permutations
 from math import atan2, cos, degrees, radians, sin
 
@@ -11,7 +12,7 @@ from .config import (
     BLACK_THRESHOLD, DIAGONAL_AXIS_MARGIN_DEG, DIAGONAL_LINE_TOLERANCE_DEG, FRAME_TIMEOUT,
     GAUSSIAN_BLUR_SIZE, HORIZONTAL_LINE_TOLERANCE_DEG, JUNCTION_APPROACH_KP,
     JUNCTION_REFERENCE_TAPE_WIDTH_PX, LINE_RECOVERY_SPEED, LINE_RECOVERY_TIMEOUT_SECONDS,
-    MIN_LINE_WIDTH, MOVE_SPEED, VERTICAL_LINE_TOLERANCE_DEG,
+    LINE_VERTICAL_SPEED_SCALE, MIN_LINE_WIDTH, MOVE_SPEED, VERTICAL_LINE_TOLERANCE_DEG,
 )
 
 
@@ -176,7 +177,12 @@ def junction_signature(tape, point, ray_offsets):
             arms.append((start + (end - start - 1) / 2) * 3 % 360)
     if len(arms) not in (2, 3):
         return None
+    return match_junction_arms(tuple(arms))
 
+
+@lru_cache(maxsize=4096)
+def match_junction_arms(arms):
+    """Reuse signature matches for repeated, quantized branch angles."""
     matches = []
     for junction_id, (_, expected) in JUNCTION_SIGNATURES.items():
         if len(arms) != len(expected):
@@ -185,6 +191,30 @@ def junction_signature(tape, point, ray_offsets):
             if all(matches_heading(measured, target) for measured, target in zip(arms, order)):
                 matches.append((sum(angle_distance(a, b) for a, b in zip(arms, order)), junction_id))
     return min(matches, default=None)
+
+
+def thin_tape(tape):
+    """Thin occupied tape regions with the same one-pixel border as the full frame."""
+    centerline = np.zeros_like(tape)
+    x, y, width, height = cv2.boundingRect(tape)
+    if not width or not height:
+        return centerline
+
+    bounds = np.s_[max(0, y - 1):y + height + 1, max(0, x - 1):x + width + 1]
+    region = tape[bounds]
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(region, connectivity=8)
+    component_areas = (stats[1:, cv2.CC_STAT_WIDTH] + 2) * (stats[1:, cv2.CC_STAT_HEIGHT] + 2)
+    if count <= 2 or np.sum(component_areas) >= 0.75 * region.size:
+        centerline[bounds] = cv2.ximgproc.thinning(region)
+        return centerline
+
+    output = centerline[bounds]
+    for index, (left, top, w, h, _) in enumerate(stats[1:], start=1):
+        part = np.s_[max(0, top - 1):top + h + 1, max(0, left - 1):left + w + 1]
+        membership = labels[part] == index
+        skeleton = cv2.ximgproc.thinning(membership.astype(np.uint8) * 255)
+        output[part][membership] = skeleton[membership]
+    return centerline
 
 
 def tape_segments(lines):
@@ -388,8 +418,8 @@ class ChristmasFollower:
 
     @staticmethod
     def move_in_image(direction, speed):
-        lr, down = np.rint(direction * speed).astype(int)
-        return int(lr), 0, -2 * int(down), 0
+        lr, down = direction * speed
+        return int(round(lr)), 0, int(round(-LINE_VERTICAL_SPEED_SCALE * down)), 0
 
     def follow_line(self, frame, valid_mask, gray, now):
         if self.last_frame is not None and now - self.last_frame > FRAME_TIMEOUT:
@@ -400,7 +430,7 @@ class ChristmasFollower:
         _, tape = cv2.threshold(gray, BLACK_THRESHOLD, 255, cv2.THRESH_BINARY_INV)
         tape = cv2.morphologyEx(cv2.bitwise_and(tape, valid_mask), cv2.MORPH_OPEN, self.kernel)
         edges = cv2.Canny(tape, 50, 150)
-        centerline = cv2.ximgproc.thinning(tape)
+        centerline = thin_tape(tape)
         features = cv2.bitwise_or(edges, centerline)
         detected = cv2.HoughLinesP(features, 1, np.pi / 180, 14, minLineLength=22, maxLineGap=12)
         lines = detected.reshape(-1, 4) if detected is not None else ()
