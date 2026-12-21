@@ -46,7 +46,11 @@ class YoloDollDetector:
         self.detect(np.zeros((self.image_size, self.image_size, 3), dtype=np.uint8))
 
     def detect(self, crop):
-        image = self.letterbox(crop, self.image_size, stride=self.stride)[0]
+        route, _ = self.detect_with_position(crop)
+        return route
+
+    def detect_with_position(self, crop):
+        image, ratio, padding = self.letterbox(crop, self.image_size, stride=self.stride)
         rgb = np.ascontiguousarray(image[:, :, ::-1].transpose(2, 0, 1))
         with self.torch.inference_mode():
             tensor = self.torch.from_numpy(rgb).to(self.device).float().div_(255).unsqueeze(0)
@@ -54,9 +58,12 @@ class YoloDollDetector:
             boxes = self.non_max_suppression(
                 prediction, DOLL_CONFIDENCE, classes=self.classes)[0]
             if len(boxes):
-                index = int(boxes[boxes[:, 4].argmax(), 5].item())
-                return self.routes[index]
-        return None
+                detection = boxes[boxes[:, 4].argmax()]
+                index = int(detection[5].item())
+                coordinates = detection[:4].detach().cpu().numpy()
+                center_x = (float((coordinates[0] + coordinates[2]) / 2) - padding[0]) / ratio[0]
+                return self.routes[index], float(np.clip(center_x, 0, crop.shape[1]))
+        return None, None
 
 
 class DollVote:
@@ -67,6 +74,7 @@ class DollVote:
         self.executor = executor if executor is not None else ThreadPoolExecutor(
             max_workers=1, thread_name_prefix='doll')
         self.pending = None
+        self.pending_with_position = False
         self.forced_route = None
         self.reset()
 
@@ -74,6 +82,7 @@ class DollVote:
         self.counter = DOLL_VOTE_LIMIT * VOTE_BY_ROUTE.get(self.forced_route, 0)
         self.discard_pending = self.pending is not None
         self.next_sample = 0.0
+        self.target_route = self.target_center_x = self.target_time = None
 
     def force_route(self, route):
         self.forced_route = route
@@ -91,22 +100,28 @@ class DollVote:
         if self.owns_executor:
             self.executor.shutdown(cancel_futures=True)
 
-    def update(self, frame, marker_corners, now, *, full_frame=False):
-        if self.forced_route is not None or self.detector is None:
-            return
+    def update(self, frame, marker_corners, now, *, full_frame=False, with_position=False):
+        if self.detector is None or (self.forced_route is not None and not with_position):
+            return False
+        detection_updated = False
         if self.pending is not None and self.pending.done():
-            route = self.pending.result()
+            if self.pending_with_position:
+                route, self.target_center_x = self.pending.result()
+                self.target_route, self.target_time = route, now
+                detection_updated = True
+            else:
+                route = self.pending.result()
             self.pending = None
-            if not self.discard_pending:
+            if not self.discard_pending and self.forced_route is None:
                 self.counter = max(-DOLL_VOTE_LIMIT, min(
                     DOLL_VOTE_LIMIT, self.counter + VOTE_BY_ROUTE.get(route, 0)))
             self.discard_pending = False
         if self.pending is not None or now < self.next_sample:
-            return
+            return detection_updated
         crop = frame
         if not full_frame:
             if marker_corners is None:
-                return
+                return detection_updated
             points = np.asarray(marker_corners).reshape(4, 2)
             left, top = points.min(axis=0)
             right, bottom = points.max(axis=0)
@@ -117,4 +132,7 @@ class DollVote:
             crop = frame[y0:, x0:x1]
         self.next_sample = now + DOLL_SAMPLE_INTERVAL
         if crop.size:
-            self.pending = self.executor.submit(self.detector.detect, crop.copy())
+            self.pending_with_position = with_position
+            detect = self.detector.detect_with_position if with_position else self.detector.detect
+            self.pending = self.executor.submit(detect, crop.copy())
+        return detection_updated

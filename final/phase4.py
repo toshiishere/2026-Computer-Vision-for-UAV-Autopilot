@@ -1,11 +1,14 @@
-"""Phase 4: align at the board, descend, pass under it, and choose a landing marker."""
+"""Phase 4: pass under the board, align with the doll, and choose a landing marker."""
+from math import atan2, cos, sin, tan
+
 import cv2
 import numpy as np
 
 from .aruco_alignment import AlignController, STOP, align_marker
 from .config import (
-    ARUCO_ALIGN_HOLD_FRAMES, DEFAULT_ROUTE, LANDING_ALIGNMENT_DISTANCE_CM, LANDING_APPROACH_HEIGHT_CM,
-    LANDING_MARKER_ID, LANDING_PASS_DISTANCE_CM, LOW_FLIGHT_HEIGHT_CM,
+    ARUCO_ALIGN_DISTANCE_CM, ARUCO_ALIGN_HOLD_FRAMES, DEFAULT_ROUTE, FRAME_TIMEOUT,
+    LANDING_ALIGNMENT_DISTANCE_CM, LANDING_APPROACH_HEIGHT_CM, LANDING_MARKER_ID,
+    LANDING_PASS_DISTANCE_CM, LOW_FLIGHT_HEIGHT_CM,
     UNDER_BOARD_ALIGNMENT_DISTANCE_CM, UNDER_BOARD_MARKER_ID,
 )
 from .floor_telemetry import FloorTelemetry, altitude_velocity
@@ -44,7 +47,7 @@ class Phase4:
         self.reset_tracking()
 
     def finish_pass(self, succeeded):
-        self.step = 'climb' if succeeded else 'pass_failed'
+        self.step = 'align_doll' if succeeded else 'pass_failed'
         self.reset_tracking()
 
     def telemetry_fresh(self, now):
@@ -57,9 +60,6 @@ class Phase4:
         if not self.telemetry_fresh(now):
             self.reset_tracking()
             return STOP, False, 'Waiting for Phase 4 telemetry - hover'
-        if self.doll_vote is not None and self.route is None and self.step != 'pass_failed':
-            self.doll_vote.update(frame, None, now, full_frame=True)
-
         tof = self.altitude.tof
         if self.step == 'align_under_board':
             return self.align_under_board(frame, now)
@@ -73,12 +73,20 @@ class Phase4:
             return STOP, False, f'Under-board pass ready | {LANDING_PASS_DISTANCE_CM} cm'
         if self.step == 'pass_failed':
             return STOP, False, 'Under-board move not confirmed | Hover'
-        if self.landing_barometer_cm is None:
+        if self.step == 'align_doll':
+            detection_updated = False
+            if self.doll_vote is not None:
+                detection_updated = self.doll_vote.update(
+                    frame, None, now, full_frame=True, with_position=True)
+            return self.align_doll(now, detection_updated)
+        if self.step == 'climb':
             climb = altitude_velocity(LANDING_APPROACH_HEIGHT_CM, tof)
             if climb:
                 return (0, 0, climb, 0), False, f'Landing approach | ToF {tof:.0f}/{LANDING_APPROACH_HEIGHT_CM:g} cm'
             self.landing_barometer_cm = self.altitude.barometer_cm
             self.step = 'align_landing'
+        if self.landing_barometer_cm is None:
+            self.landing_barometer_cm = self.altitude.barometer_cm
 
         return self.align_landing(frame)
 
@@ -94,6 +102,37 @@ class Phase4:
             self.reset_tracking()
             return STOP, False, f'ID {UNDER_BOARD_MARKER_ID} aligned | Ready to descend'
         return command, False, status
+
+    def align_doll(self, now, detection_updated):
+        if self.doll_vote is None or self.doll_vote.detector is None:
+            self.reset_tracking()
+            return STOP, False, 'YOLO unavailable | Cannot align landing doll'
+        center_x = self.doll_vote.target_center_x
+        target_time = self.doll_vote.target_time
+        if (center_x is None or target_time is None
+                or now - target_time > FRAME_TIMEOUT):
+            self.reset_tracking()
+            return STOP, False, 'Searching for landing doll | Hover'
+
+        intrinsic = self.aruco_vision.intrinsic
+        focal_x = float(intrinsic[0, 0])
+        principal_x = float(intrinsic[0, 2])
+        if not np.isfinite((center_x, focal_x, principal_x)).all() or focal_x <= 0:
+            self.reset_tracking()
+            return STOP, False, 'Invalid doll position or camera calibration | Hover'
+
+        angle = atan2(center_x - principal_x, focal_x)
+        position = (ARUCO_ALIGN_DISTANCE_CM * tan(angle), 0.0, ARUCO_ALIGN_DISTANCE_CM)
+        normal = (sin(angle), 0.0, cos(angle))
+        command, aligned = self.alignment.velocity(position, normal, target_distance=None)
+        if detection_updated:
+            self.aligned_frames = self.aligned_frames + 1 if aligned else 0
+        if self.aligned_frames >= ARUCO_ALIGN_HOLD_FRAMES:
+            self.step = 'climb'
+            self.reset_tracking()
+            return STOP, False, f'Doll aligned | Climbing to {LANDING_APPROACH_HEIGHT_CM:g} cm'
+        return (command[0], 0, 0, command[3]), False, (
+            f'Align landing doll | Stable {self.aligned_frames}/{ARUCO_ALIGN_HOLD_FRAMES} | FB held')
 
     def landing_marker(self, detections):
         if len(detections) == 2:
