@@ -147,7 +147,7 @@ class Phase4:
             if detections:
                 _, corners = detections[0]
                 marker_right = corners[..., 0].mean() >= frame.shape[1] / 2
-                yaw = LANDING_SEARCH_YAW_SPEED if marker_right else -LANDING_SEARCH_YAW_SPEED
+                yaw = -LANDING_SEARCH_YAW_SPEED if marker_right else LANDING_SEARCH_YAW_SPEED
                 ids = np.array([[LANDING_MARKER_ID]], dtype=np.int32)
                 cv2.aruco.drawDetectedMarkers(frame, [corners], ids)
                 status += ' | Looking left' if marker_right else ' | Looking right'

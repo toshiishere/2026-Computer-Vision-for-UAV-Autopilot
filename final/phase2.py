@@ -7,7 +7,7 @@ import cv2
 from .aruco_alignment import AlignController, STOP, align_marker
 from .config import (
     ARUCO_ALIGN_HOLD_FRAMES, MIN_FLIGHT_TOF, PHASE2_ARUCO_ALIGNMENT_DISTANCE_CM, TOF_MAX_GAP,
-    TOF_MAX_VALID, WALL_ENTRY_MARKER_ID, WALL_EXIT_MARKER_ID,
+    TOF_MAX_VALID, WALL_ENTRY_ALIGN_HOLD_FRAMES, WALL_ENTRY_MARKER_ID, WALL_EXIT_MARKER_ID,
 )
 from .tree_route import ChristmasFollower, JUNCTION_SIGNATURES
 
@@ -66,7 +66,8 @@ class Phase2:
             frame, marker_id, detection, self.aruco_vision, self.alignment,
             target_distance=PHASE2_ARUCO_ALIGNMENT_DISTANCE_CM)
         self.aligned_frames = self.aligned_frames + 1 if aligned else 0
-        if self.aligned_frames >= ARUCO_ALIGN_HOLD_FRAMES:
+        hold_frames = WALL_ENTRY_ALIGN_HOLD_FRAMES if marker_id == WALL_ENTRY_MARKER_ID else ARUCO_ALIGN_HOLD_FRAMES
+        if self.aligned_frames >= hold_frames:
             self.reset_alignment()
             if self.step == 'align_exit':
                 return STOP, True, f'Aligned with exit marker {marker_id}'

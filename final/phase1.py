@@ -7,12 +7,13 @@ import cv2
 from .aruco_alignment import AlignController, AlignmentPID, STOP, align_marker, marker_plane
 from .cas import FaceDistance, face_correction
 from .config import (
-    ARUCO_ALIGN_DISTANCE_CM, ARUCO_ALIGN_HOLD_FRAMES, ARUCO_ALIGN_POSITION_DEADBAND,
+    ARUCO_ALIGN_POSITION_DEADBAND,
     BOARD_CLIMB_TIMEOUT_SECONDS, BOARD_CROSS_SPEED, BOARD_CROSS_TIMEOUT_SECONDS,
     BOARD_FLIGHT_HEIGHT_CM, BOARD_HEIGHT_KP, BOARD_HEIGHT_TOLERANCE_CM, BOARD_VERTICAL_SPEED_LIMIT,
     FACE_APPROACH_MAX_SPEED, FACE_CENTER_TOLERANCE_CM, FACE_DISTANCE_TOLERANCE_CM,
     MIN_FLIGHT_TOF, WALL_ENTRY_ALIGN_DERIVATIVE_FILTER_SECONDS, WALL_ENTRY_ALIGN_GAINS,
-    WALL_ENTRY_DOLL_SEARCH_DISTANCE_CM, WALL_ENTRY_DOLL_VOTE_THRESHOLD,
+    WALL_ENTRY_ALIGN_HOLD_FRAMES,
+    WALL_ENTRY_DOLL_SEARCH_DISTANCE_CM, WALL_ENTRY_DOLL_VOTE_THRESHOLD, WALL_ENTRY_FINAL_ALIGN_DISTANCE_CM,
     WALL_ENTRY_FACE_DISTANCE_CM, WALL_ENTRY_FACE_HEIGHT_CM, WALL_ENTRY_FACE_HEIGHT_PID_GAINS,
     WALL_ENTRY_FACE_HEIGHT_TOLERANCE_CM, WALL_ENTRY_FACE_MEDIAN_FRAMES,
     WALL_ENTRY_FACE_PID_DERIVATIVE_FILTER_SECONDS, WALL_ENTRY_FACE_PID_GAINS,
@@ -191,7 +192,7 @@ class Phase1:
             return self.recover_entry_marker(tof, f'Finding doll under ID {WALL_ENTRY_MARKER_ID}{vote_status}')
 
         approaching = self.step == 'approach_entry'
-        target_distance = WALL_ENTRY_DOLL_SEARCH_DISTANCE_CM if approaching else ARUCO_ALIGN_DISTANCE_CM
+        target_distance = WALL_ENTRY_DOLL_SEARCH_DISTANCE_CM if approaching else WALL_ENTRY_FINAL_ALIGN_DISTANCE_CM
         command, aligned, status = align_marker(
             frame, WALL_ENTRY_MARKER_ID, detection, self.aruco_vision, self.alignment,
             target_distance=target_distance, center_on_camera_x=approaching)
@@ -214,7 +215,7 @@ class Phase1:
                 return STOP, False, f'Doll decided | Final ID {WALL_ENTRY_MARKER_ID} alignment{vote_status}'
             return command, False, status + vote_status
         self.aligned_frames = self.aligned_frames + 1 if aligned else 0
-        ready = doll_decided and self.aligned_frames >= ARUCO_ALIGN_HOLD_FRAMES
+        ready = doll_decided and self.aligned_frames >= WALL_ENTRY_ALIGN_HOLD_FRAMES
         return command, ready, status + vote_status
 
     def recover_entry_marker(self, tof, status=None):
