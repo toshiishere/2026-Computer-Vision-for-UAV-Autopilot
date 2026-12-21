@@ -32,7 +32,6 @@ from final.config import (
     FRAME_TIMEOUT, KEY_DISPLAY_SECONDS, LANDING_PASS_DISTANCE_CM, LANDING_PASS_SPEED_CM_S,
     LANDING_PASS_TIMEOUT_SECONDS,
     MANUAL_CONTROL_SPEED, MANUAL_TIMEOUT, RC_HOVER_VERTICAL_OFFSET,
-    WALL_EXIT_POST_TURN_BACKOFF_CM, WALL_EXIT_POST_TURN_TIMEOUT_SECONDS,
     WALL_EXIT_TURN_DEGREES, WALL_EXIT_TURN_TIMEOUT_SECONDS,
 )
 from final.doll_vision import DollVote, YoloDollDetector
@@ -51,6 +50,7 @@ STAGE_SHORTCUTS = {
     ord('5'): (1, 'follow_wall', 'Phase 2 | Follow line'),
 }
 ROUTE_SHORTCUTS = {ord('o'): 'ginger', ord('p'): 'snorlax'}
+LANDING_ROUTE_LABELS = {'ginger': 'Gingerbread | Right marker', 'snorlax': 'Snorlax | Left marker'}
 
 
 def manual_velocity(keys):
@@ -257,9 +257,6 @@ def main():
                 elif action == 'turn':
                     table_phase.finish_turn(succeeded)
                     status = 'Right turn complete' if succeeded else 'Right turn not confirmed | Hover'
-                elif action == 'reverse':
-                    table_phase.finish_reverse(succeeded)
-                    status = 'Post-turn reverse complete' if succeeded else 'Post-turn reverse not confirmed | Hover'
                 elif action == 'pass':
                     landing_phase.finish_pass(succeeded)
                     status = 'Pass complete | Climbing' if succeeded else 'Under-board move not confirmed | Hover'
@@ -375,13 +372,9 @@ def main():
                         command, phase_complete, status = phase.update(frame, now)
                     decision_time = monotonic()
                     if decision_time - now <= FRAME_TIMEOUT:
-                        if phase is table_phase and table_phase.telemetry_fresh(decision_time):
-                            if table_phase.turn_ready:
-                                begin_flight('turn', 'Turning right', execute_blocking_command, drone,
-                                             f'cw {WALL_EXIT_TURN_DEGREES}', WALL_EXIT_TURN_TIMEOUT_SECONDS)
-                            elif table_phase.reverse_ready:
-                                begin_flight('reverse', 'Backing up after turn', execute_blocking_command, drone,
-                                             f'back {WALL_EXIT_POST_TURN_BACKOFF_CM}', WALL_EXIT_POST_TURN_TIMEOUT_SECONDS)
+                        if phase is table_phase and table_phase.turn_ready and table_phase.telemetry_fresh(decision_time):
+                            begin_flight('turn', 'Turning right', execute_blocking_command, drone,
+                                         f'cw {WALL_EXIT_TURN_DEGREES}', WALL_EXIT_TURN_TIMEOUT_SECONDS)
                         elif phase is landing_phase and landing_phase.pass_ready and landing_phase.telemetry_fresh(decision_time):
                             begin_flight('pass', 'Moving under board', execute_blocking_command, drone,
                                          f'go {LANDING_PASS_DISTANCE_CM} 0 0 {LANDING_PASS_SPEED_CM_S}',
@@ -392,7 +385,10 @@ def main():
                             if phase is face_phase:
                                 wall_phase.select_route(doll_vote.route)
                             phase_index += 1
-                            phases[phase_index].reset()
+                            if phase is table_phase:
+                                landing_phase.reset('descend_under_board')
+                            else:
+                                phases[phase_index].reset()
                             status = f'Entering Phase {phase_index + 1}'
                             if phases[phase_index] is wall_phase:
                                 status += f' | Route {wall_phase.follower.route}'
@@ -419,8 +415,9 @@ def main():
                     command = STOP
                 rc_command = mission_rc(command)
                 drone.send_rc_control(*rc_command)
-            if new_frame and (pending_action == 'reverse'
-                              or (phases[phase_index] is landing_phase and rc_command[1] < 0)):
+            phase = phases[phase_index]
+            if new_frame and rc_command[1] < 0 and (
+                    phase is landing_phase or (phase is table_phase and phase.step == 'align_under_board')):
                 face_distance.detect(frame)
             display = (frame if frame is not None else waiting_frame).copy()
             exiting = quit_requested and pending_flight is None
@@ -436,8 +433,9 @@ def main():
                        'O: Ginger | P: Snorlax | Space: pause | Enter: resume | Q: quit',
                        f'RC LR/FB/UD/YAW {rc_command}']
                 if phases[phase_index] is landing_phase:
-                    selected = f' | {landing_phase.route}' if landing_phase.route is not None else ''
-                    hud.append(f'Landing doll vote {landing_vote.counter:+d}{selected}')
+                    route = landing_phase.route or landing_vote.route
+                    label = LANDING_ROUTE_LABELS.get(route, 'Waiting for doll vote')
+                    hud.append(f'Landing doll vote {landing_vote.counter:+d} | {label}')
                 elif doll_vote.forced_route is not None:
                     hud.append(f'Route override {doll_vote.route} ({doll_vote.counter:+d})')
                 timing = f'Vision {vision_ms:.1f} ms | Frame gap {frame_gap_ms:.1f} ms'

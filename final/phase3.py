@@ -1,11 +1,13 @@
-"""Phase 3: back away from the wall exit marker, turn right, then reverse again."""
+"""Phase 3: back away from the exit marker, turn right, and align with the under-board marker."""
 import cv2
 
-from .aruco_alignment import AlignController, STOP, align_marker, marker_plane
+from .aruco_alignment import AlignController, STOP, align_marker, align_under_board_marker, marker_plane
 from .config import (
-    MIN_FLIGHT_TOF, WALL_EXIT_BACKOFF_DISTANCE_CM, WALL_EXIT_BACKOFF_HEIGHT_CM,
+    ARUCO_ALIGN_HOLD_FRAMES, MIN_FLIGHT_TOF, UNDER_BOARD_MARKER_ID,
+    UNDER_BOARD_SEARCH_BACK_SPEED, UNDER_BOARD_SEARCH_TIMEOUT_SECONDS,
+    WALL_EXIT_BACKOFF_DISTANCE_CM, WALL_EXIT_BACKOFF_HEIGHT_CM,
     WALL_EXIT_BACKOFF_SPEED, WALL_EXIT_BACKOFF_TIMEOUT_SECONDS, WALL_EXIT_MARKER_ID,
-    WALL_EXIT_POST_TURN_BACKOFF_CM, WALL_EXIT_TURN_DEGREES,
+    WALL_EXIT_TURN_DEGREES,
 )
 from .floor_telemetry import FloorTelemetry, altitude_velocity
 
@@ -26,16 +28,13 @@ class Phase3:
         self.altitude.reset_reference_samples()
         self.alignment.reset()
         self.turn_ready = False
-        self.reverse_ready = False
+        self.aligned_frames = 0
 
     def finish_turn(self, succeeded):
-        self.step = 'reverse_after_turn' if succeeded else 'turn_failed'
-        self.turn_ready = False
+        self.step = 'align_under_board' if succeeded else 'turn_failed'
+        self.started = None
+        self.reset_tracking()
         self.altitude.sample_time = None
-
-    def finish_reverse(self, succeeded):
-        self.step = 'reverse_complete' if succeeded else 'reverse_failed'
-        self.reverse_ready = False
 
     def resume(self, now, paused_since):
         self.reset_tracking()
@@ -47,34 +46,29 @@ class Phase3:
 
     def update(self, frame, now, packet):
         self.turn_ready = False
-        self.reverse_ready = False
         if self.step == 'turn_failed':
             return STOP, False, 'Right turn not confirmed | Hover'
-        if self.step == 'reverse_failed':
-            return STOP, False, 'Post-turn reverse not confirmed | Hover'
         if not self.telemetry_fresh(now):
             self.reset_tracking()
         self.altitude.update(packet, now)
         if not self.telemetry_fresh(now):
             return STOP, False, 'Waiting for Phase 3 telemetry - hover'
-        if self.step == 'reverse_complete':
-            return STOP, True, 'Post-turn reverse complete | Entering Phase 4'
         if self.altitude.floor_offset is None:
             return STOP, False, 'Measuring floor height - hover'
 
         tof = self.altitude.tof
+        if self.step == 'align_under_board':
+            return self.align_under_board(frame, now, tof)
         height = self.altitude.height if self.altitude.height - tof > MIN_FLIGHT_TOF else tof
         status = f'Height {height:.0f}/{WALL_EXIT_BACKOFF_HEIGHT_CM:g} cm | ToF {tof:.0f} cm'
         vertical = (altitude_velocity(WALL_EXIT_BACKOFF_HEIGHT_CM, height)
                     if self.step == 'reach_backoff_height' else 0)
         if tof <= MIN_FLIGHT_TOF:
+            self.aligned_frames = 0
             return (0, 0, max(0, vertical), 0), False, f'Clearance below reverse path too low | {status}'
         if self.step == 'turn_right':
             self.turn_ready = True
             return STOP, False, f'Right turn ready | {WALL_EXIT_TURN_DEGREES} deg'
-        if self.step == 'reverse_after_turn':
-            self.reverse_ready = True
-            return STOP, False, f'Post-turn reverse ready | {WALL_EXIT_POST_TURN_BACKOFF_CM} cm'
         if self.step == 'reach_backoff_height' and vertical:
             return (0, 0, vertical, 0), False, f'Reaching backoff height | {status}'
 
@@ -99,3 +93,26 @@ class Phase3:
         reverse = -min(WALL_EXIT_BACKOFF_SPEED, max(8, round((WALL_EXIT_BACKOFF_DISTANCE_CM - distance) * 0.5)))
         return (command[0], reverse, 0, command[3]), False, (
             f'Backoff ID {WALL_EXIT_MARKER_ID} | {distance:.0f}/{WALL_EXIT_BACKOFF_DISTANCE_CM:g} cm | {status}')
+
+    def align_under_board(self, frame, now, tof):
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        detection = self.aruco_vision.detect(gray, UNDER_BOARD_MARKER_ID, now)
+        pose, _, ids = detection
+        if pose is None and (ids is None or UNDER_BOARD_MARKER_ID not in ids):
+            self.aligned_frames = 0
+            self.alignment.reset()
+            if tof <= MIN_FLIGHT_TOF:
+                return STOP, False, 'Clearance below reverse path too low'
+            if self.started is None:
+                self.started = now
+            if now - self.started >= UNDER_BOARD_SEARCH_TIMEOUT_SECONDS:
+                return STOP, False, f'ID {UNDER_BOARD_MARKER_ID} search timed out | Hover'
+            return (0, -UNDER_BOARD_SEARCH_BACK_SPEED, 0, 0), False, f'Backing up to find ID {UNDER_BOARD_MARKER_ID}'
+
+        self.started = None
+        command, aligned, status = align_under_board_marker(
+            frame, detection, self.aruco_vision, self.alignment, tof)
+        self.aligned_frames = self.aligned_frames + 1 if aligned else 0
+        if self.aligned_frames >= ARUCO_ALIGN_HOLD_FRAMES:
+            return STOP, True, f'ID {UNDER_BOARD_MARKER_ID} aligned | Ready for Phase 4'
+        return command, False, status

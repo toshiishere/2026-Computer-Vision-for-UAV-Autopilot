@@ -79,7 +79,7 @@ class Phase2:
         self.follower.clear_junction()
 
     def check_telemetry(self, packet, now, command):
-        if self.step != 'follow_wall':
+        if self.step not in ('align_entry', 'follow_wall'):
             return command
         if packet is not self.state_packet:
             self.state_packet, self.state_time = packet, now
